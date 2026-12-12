@@ -1534,6 +1534,7 @@ impl Inner {
                     name: snap.config.name.clone(),
                     backend: BackendKind::LinuxContainer,
                     state,
+                    recovery: None,
                     ip_address: snap.config.network.ip_address(),
                     adb_port: snap.config.network.adb_port(),
                     wayland_socket: snap.wayland_socket.clone(),
@@ -1569,6 +1570,7 @@ fn leftover_status(leftover: &Leftover) -> InstanceStatus {
         name,
         backend: BackendKind::LinuxContainer,
         state: InstanceState::Failed,
+        recovery: Some(leftover.blocked_message("Recovery needed")),
         ip_address,
         adb_port,
         wayland_socket: None,
@@ -3221,6 +3223,13 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "survivor");
         assert_eq!(listed[0].state, InstanceState::Failed);
+        let recovery = listed[0].recovery.as_deref().unwrap();
+        assert!(recovery.contains("survivor") && recovery.contains("reboot"));
+        assert!(before.recovery.is_none());
+        assert_eq!(
+            fx.backend.status("survivor").await.unwrap().recovery,
+            listed[0].recovery
+        );
         assert_eq!(listed[0].ip_address, "10.177.0.5");
         assert_eq!(listed[0].metrics.pid, before.metrics.pid);
         assert_eq!(

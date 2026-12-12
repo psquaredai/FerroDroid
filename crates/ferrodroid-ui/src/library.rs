@@ -289,6 +289,10 @@ impl FerroDroidApp {
     }
 
     fn control(&mut self, snap: &UiSnapshot, id: &str) {
+        if let Some(reason) = snap.recovery(id) {
+            self.message = Some(reason.to_owned());
+            return;
+        }
         if snap.can_start(id) {
             self.launch(vec![id.into()]);
         } else if snap.daemon_online
@@ -332,9 +336,18 @@ impl FerroDroidApp {
                     {
                         self.dispatch(UiAction::OpenCompositor(self.compositor.clone()));
                     }
-                    if snap.has_active_instances()
+                    if snap.has_managed_instances()
                         && ui
-                            .add_enabled(snap.busy_message.is_none(), danger_action("Stop all"))
+                            .add_enabled(
+                                snap.busy_message.is_none(),
+                                danger_action(
+                                    if snap.live_status.values().any(|s| s.recovery.is_some()) {
+                                        "Stop managed guests"
+                                    } else {
+                                        "Stop all"
+                                    },
+                                ),
+                            )
                             .clicked()
                     {
                         self.dispatch(UiAction::StopAllRunning);
@@ -355,6 +368,14 @@ impl FerroDroidApp {
                     }
                 });
                 ui.add_space(10.);
+                // Recovery records can outlive the local instance configuration.
+                for guest in snap.live_status.values() {
+                    if let Some(reason) = &guest.recovery
+                        && !snap.instances.iter().any(|i| i.id == guest.id)
+                    {
+                        ui.colored_label(ACCENT_AMBER_LIGHT, reason);
+                    }
+                }
                 if snap.instances.is_empty() {
                     self.render_onboarding_wizard(ui, snap);
                     return;
@@ -637,12 +658,15 @@ impl FerroDroidApp {
     }
 }
 
-fn control_label(snap: &UiSnapshot, id: &str) -> Option<&'static str> {
+pub(super) fn control_label(snap: &UiSnapshot, id: &str) -> Option<&'static str> {
     if snap.can_start(id) {
         return Some("Launch");
     }
     if !snap.daemon_online || !snap.status_available {
         return None;
+    }
+    if snap.recovery(id).is_some() {
+        return Some("Recovery");
     }
     match snap.live_status.get(id)?.state {
         InstanceState::Running | InstanceState::Starting => Some("Stop"),

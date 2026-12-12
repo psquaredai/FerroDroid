@@ -40,6 +40,9 @@ pub struct InstanceStatus {
     pub name: String,
     pub backend: BackendKind,
     pub state: InstanceState,
+    /// Present when a previous engine session left a guest this daemon cannot control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<String>,
     pub ip_address: String,
     pub adb_port: u16,
     pub wayland_socket: Option<String>,

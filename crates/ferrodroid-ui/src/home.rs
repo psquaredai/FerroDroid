@@ -256,7 +256,10 @@ impl FerroDroidApp {
                             self.dismissed_banner = banner.map(|(_, msg)| msg.clone());
                         }
                         if let Some(msg) = &self.message {
-                            ui.colored_label(ACCENT_AMBER_LIGHT, msg);
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).color(ACCENT_AMBER_LIGHT))
+                                    .wrap(),
+                            );
                         } else if let Some((error, msg)) = banner {
                             ui.add(
                                 egui::Label::new(RichText::new(msg).color(if *error {
@@ -723,6 +726,7 @@ pub(super) fn status(snap: &UiSnapshot, id: &str) -> (&'static str, Color32) {
         InstanceState::Running => ("Running", STATUS_ONLINE),
         InstanceState::Starting => ("Starting", STATUS_ECO),
         InstanceState::Stopping => ("Stopping", STATUS_ECO),
+        InstanceState::Failed if snap.recovery(id).is_some() => ("Recovery needed", STATUS_DANGER),
         InstanceState::Failed => ("Cleanup needed", STATUS_DANGER),
         InstanceState::Frozen => ("Frozen", Color32::from_rgb(105, 185, 255)),
         InstanceState::Stopped => ("Stopped", Color32::from_gray(138)),

@@ -280,6 +280,9 @@ pub fn evaluate(
                 if let Some(status) = list.iter().find(|s| &s.id == id)
                     && is_active(status.state)
                 {
+                    if let Some(reason) = &status.recovery {
+                        bail!("cannot {action}. {reason} Nothing was changed.");
+                    }
                     let hint = if matches!(status.state, InstanceState::Failed) {
                         format!("run `ferrodroid instance stop {id} --force` to clean it up first")
                     } else {
@@ -502,6 +505,7 @@ mod tests {
             name: id.into(),
             backend: BackendKind::LinuxContainer,
             state,
+            recovery: None,
             ip_address: "10.0.0.2".into(),
             adb_port: 5555,
             wayland_socket: None,
@@ -633,6 +637,26 @@ mod tests {
         let err = evaluate(&view, Some(""), &ids(&["d"]), &[], "delete").unwrap_err();
         assert!(err.to_string().contains("--force"), "{err}");
         evaluate(&view, Some(""), &ids(&["b", "unknown"]), &[], "delete").unwrap();
+    }
+
+    #[test]
+    fn recovery_survives_rpc_and_never_suggests_forcing_an_unowned_guest() {
+        let mut guest = status("guest", InstanceState::Failed);
+        let old = serde_json::to_value(&guest).unwrap();
+        assert!(old.get("recovery").is_none());
+        assert!(
+            serde_json::from_value::<InstanceStatus>(old)
+                .unwrap()
+                .recovery
+                .is_none()
+        );
+        guest.recovery = Some("Guest belongs to an earlier session.".into());
+        let json = serde_json::to_vec(&guest).unwrap();
+        let view = DaemonView::Online(vec![serde_json::from_slice(&json).unwrap()]);
+        let err = evaluate(&view, Some(""), &ids(&["guest"]), &[], "rebase").unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("earlier session"));
+        assert!(!message.contains("--force"));
     }
 
     #[test]

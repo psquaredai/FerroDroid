@@ -125,6 +125,16 @@ impl UiSnapshot {
         self.live_status.values().any(|s| guard::is_active(s.state))
     }
 
+    pub fn recovery(&self, id: &str) -> Option<&str> {
+        self.live_status.get(id)?.recovery.as_deref()
+    }
+
+    pub fn has_managed_instances(&self) -> bool {
+        self.live_status
+            .values()
+            .any(|s| guard::is_active(s.state) && s.recovery.is_none())
+    }
+
     pub fn total_memory_mb(&self) -> u64 {
         self.live_status
             .values()
@@ -758,7 +768,7 @@ fn report_control(
 fn active_ids(live: &HashMap<String, InstanceStatus>) -> Vec<String> {
     let mut ids: Vec<String> = live
         .values()
-        .filter(|s| guard::is_active(s.state))
+        .filter(|s| guard::is_active(s.state) && s.recovery.is_none())
         .map(|s| s.id.clone())
         .collect();
     ids.sort();
@@ -935,6 +945,7 @@ mod tests {
             name: id.into(),
             backend: BackendKind::LinuxContainer,
             state,
+            recovery: None,
             ip_address: "10.0.0.2".into(),
             adb_port: 5555,
             wayland_socket: None,
@@ -1015,6 +1026,9 @@ mod tests {
         ] {
             live.insert(id.to_string(), status(id, st));
         }
+        let mut unowned = status("e", InstanceState::Failed);
+        unowned.recovery = Some("Restart required".into());
+        live.insert("e".to_string(), unowned);
         assert_eq!(active_ids(&live), vec!["a", "b", "d"]);
     }
 

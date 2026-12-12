@@ -256,7 +256,7 @@ enum InstanceCommand {
     Freeze { id: String },
     /// Resume a frozen instance.
     Thaw { id: String },
-    /// Show live status & RAM/CPU telemetry from `ferrodroidd`.
+    /// Show live status, RAM/CPU telemetry and any recovery instructions.
     Status { id: String },
     /// Execute a command inside a running Android container (e.g. `ferrodroid instance exec e7-master -- logcat -d`).
     Exec {

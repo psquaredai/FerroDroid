@@ -28,11 +28,29 @@ fn running(id: &str) -> InstanceStatus {
         name: id.into(),
         backend: BackendKind::LinuxContainer,
         state: InstanceState::Running,
+        recovery: None,
         ip_address: String::new(),
         adb_port: 0,
         wayland_socket: None,
         metrics: InstanceMetrics::default(),
     }
+}
+
+#[test]
+fn unowned_guest_offers_recovery_instead_of_cleanup() {
+    let mut snap = sample();
+    let mut guest = running("guest-1");
+    guest.state = InstanceState::Failed;
+    guest.recovery = Some("Save progress and reboot.".into());
+    snap.live_status.insert(guest.id.clone(), guest);
+    assert!(snap.has_active_instances());
+    assert!(!snap.has_managed_instances());
+    assert!(!snap.can_start("guest-1"));
+    assert_eq!(super::home::status(&snap, "guest-1").0, "Recovery needed");
+    assert_eq!(
+        super::library::control_label(&snap, "guest-1"),
+        Some("Recovery")
+    );
 }
 
 #[test]
