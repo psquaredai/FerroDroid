@@ -4,9 +4,12 @@
 
 ## 1. Fix before the alpha
 
-- [ ] **Protect guest profiles.** Capture a fresh template before login. Patch the game, rebase two guests and restart them. Verify separate sign-ins and saves. Interrupt the update and confirm the old template still works.
-- [ ] **Recover from daemon failures.** Close the log pipe during start and stop. Restart the daemon with a live guest. Recover ownership or block conflicting operations and show a safe recovery procedure in the launcher and CLI.
-- [ ] **Clean up host changes.** Compare mounts, cgroups, network interfaces, forwarding, firewall rules and DHCP before launch and after a failed boot or final stop. Remove only resources created by FerroDroid.
+- [x] **Protect guest profiles in storage tests.** Recover interrupted template swaps on lookup and boot, reject ambiguous backups and preserve sign-ins and guest-only assets during rebase.
+- [ ] **Verify with Android.** Capture a fresh pre-login template, patch the game, rebase two guests and restart them. Check separate saves and sign-ins after the APK path changes. Measure space used by retired versions and staging directories.
+- [x] **Handle lost logs and daemon restarts in tests.** Close the log stream during start and stop, simulate a restart with a live guest, block conflicting operations and show [recovery guidance](README.md#recovering-after-an-engine-restart).
+- [ ] **Verify recovery on a disposable host.** Restart the systemd service during a guest session. Check ownership records, reported state and the recovery procedure. Test older guests without records.
+- [x] **Track network ownership in simulated tests.** Roll back failed setup, protect other guests and preserve foreign links, firewall rules and DHCP services.
+- [ ] **Verify host cleanup.** Compare mounts, cgroups, interfaces, forwarding, firewall rules and DHCP before launch and after a failed boot or final stop. Test iptables-legacy and nft, simultaneous services and a daemon crash.
 - [ ] **Check privileged access.** Test PolicyKit and systemd activation with the intended user and a second account. Verify socket permissions, Wayland and audio access, reboot, upgrade and removal. Block offline storage changes when guest state is uncertain.
 - [ ] **Verify downloads.** Check images and translation packages against trusted digests before extraction. A corrupt or interrupted download must leave the working installation intact.
 - [ ] **Check resource limits.** Track Android processes that move outside the guest cgroup. Verify CPU and memory accounting, freeze and thaw against the full guest process list.

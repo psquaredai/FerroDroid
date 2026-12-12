@@ -80,6 +80,10 @@ A template is a read-only copy of a stopped instance’s Android `/data`. Overla
 
 Capture requires a standalone source. Stop all dependent guests before updating a template. A template with dependent instances cannot be deleted, even when they are stopped.
 
+If capture stops during replacement, the next template lookup or guest start can restore a single complete previous version. If several versions could be valid, FerroDroid stops and leaves them in place. Keep a backup of the entire data directory before updating. Hidden staging and retired directories can occupy disk space and may contain private data.
+
+Rebase keeps guest-only files and general app saves. It refreshes selected packages, matching OBB files and Epic Seven resources when the template provides replacements. A full guest clone still copies account data. Use a pre-login template for separate accounts.
+
 <details>
 <summary>Fish CLI walkthrough for a fresh four-guest setup</summary>
 
@@ -159,12 +163,21 @@ A separate eight-guest check used **16.15 GiB** of allocated storage including A
 
 ## Known limits
 
-- **Shutdown and recovery.** Stop all instances before restarting the daemon. A new daemon cannot take over orphaned containers. Closing a terminal during startup can leave an instance in `Starting`. Shared mounts, bridge rules and DHCP may outlive the last guest.
+- **Shutdown and recovery.** Stop all instances before restarting the daemon. If the engine restarts with a guest still active, follow the [recovery steps](#recovering-after-an-engine-restart).
+- **Host networking.** After the last guest stops, the daemon tries to release the network resources it created. Ownership tracking lasts for one daemon session. Crashes, unknown bridge ports or failed cleanup can leave resources behind. Other services may rely on forwarding. Firewall setup needs the iptables comment extension.
 - **Resource controls.** Some Android processes run outside the instance cgroup. Per-instance CPU counters can underreport work, and limits or freeze may cover only part of a guest.
 - **Display and audio.** Guest-side Eco pacing depends on the Android build. After a compositor crash, a frame cap may persist until the guest restarts. Audio focus depends on stream order. Without a usable host audio socket, Android starts with silent audio.
 - **Host access.** Keep the data directory private. Anyone with daemon access can start containers and run commands as root inside them. Use only trusted images. Avoid changing storage from a second mount namespace while guests are active.
 
 See the [roadmap](ROADMAP.md) for alpha blockers, playtests and planned features.
+
+### Recovering after an engine restart
+
+1. In **Instances**, select **Recovery** next to the affected guest. From the CLI, run `ferrodroid instance status guest-1` with your own guest ID and read the `recovery` field. The daemon blocks conflicting operations when it detects a guest from an earlier session.
+2. Save progress in any responsive guest. Stop the guests the current engine still controls. Leave guest files, templates and ownership records intact.
+3. When you can safely restart the host, reboot and check the guest status again. The default runtime directory is temporary. If recovery is still required, keep the data intact and report the redacted status and engine logs.
+
+Guests started by older builds may have no ownership record. Check that all guests have stopped before upgrading the installed daemon.
 
 ## How it fits together
 
