@@ -160,17 +160,21 @@ impl RecordStore {
             .map_err(|reason| anyhow!("refusing to write an invalid record: {reason}"))?;
         self.ensure_dir()?;
         let payload = serde_json::to_vec_pretty(record).context("failed to encode record")?;
+        if payload.len() as u64 > MAX_RECORD_BYTES {
+            anyhow::bail!("ownership record exceeds the read limit");
+        }
         let temp = self.dir.join(format!(
             ".{id}{RECORD_SUFFIX}.{}.{}{TEMP_SUFFIX}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
         let path = self.path(id);
-        let written = create_private_file(&temp)
-            .and_then(|mut file| {
-                file.write_all(&payload)?;
-                file.sync_all()
-            })
+        // Only clean up a temporary file we actually created.
+        let mut file =
+            create_private_file(&temp).context("cannot create temporary ownership record")?;
+        let written = file
+            .write_all(&payload)
+            .and_then(|()| file.sync_all())
             .and_then(|()| fs::rename(&temp, &path));
         if let Err(err) = written {
             let _ = fs::remove_file(&temp);
@@ -482,7 +486,7 @@ fn unescape_mount_path(field: &str) -> PathBuf {
 
 /// The advice every blocked operation ends with. It changes nothing on the host by itself
 /// and never asks to kill processes, force unmounts or delete records.
-const SAFE_RECOVERY: &str = "FerroDroid leaves it untouched. To recover safely: save your progress in that guest if it still responds, stop your other guests normally, reboot the computer when it suits you and then try again. If it is still blocked after a reboot, keep the instance data as it is and report the problem instead of deleting files.";
+const SAFE_RECOVERY: &str = "If you can, save your progress and stop your other guests normally. When ready, reboot the computer and try again. If still blocked, keep the instance data as it is and report the problem.";
 
 /// Guest state for an instance that this daemon run does not own.
 #[derive(Debug, Clone)]
@@ -768,6 +772,17 @@ mod tests {
         bad.config.network.slot = 0;
         assert!(store.write(&bad).is_err());
         assert!(!store.path("g6").exists());
+    }
+
+    #[test]
+    fn oversized_record_never_replaces_a_readable_one() {
+        let dir = TestDir::new("record-size");
+        let store = RecordStore::new(&dir.0);
+        let mut record = OwnershipRecord::new("first", &config("g1", 1), None);
+        store.write(&record).unwrap();
+        record.daemon = "a".repeat(MAX_RECORD_BYTES as usize);
+        assert!(store.write(&record).is_err());
+        assert_eq!(store.load("g1").unwrap().unwrap().daemon, "first");
     }
 
     #[test]

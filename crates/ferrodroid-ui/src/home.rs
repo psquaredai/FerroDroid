@@ -233,6 +233,18 @@ impl FerroDroidApp {
     }
 
     pub(super) fn messages(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
+        if let Some(reason) = &snap.status_error {
+            egui::TopBottomPanel::bottom("instance_status_error")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(BG_CARD)
+                        .inner_margin(egui::Margin::symmetric(20, 8)),
+                )
+                .show(ctx, |ui| {
+                    ui.colored_label(ACCENT_AMBER_LIGHT, "Guest status unavailable");
+                    ui.add(egui::Label::new(reason).wrap());
+                });
+        }
         let banner = snap
             .status_banner
             .as_ref()

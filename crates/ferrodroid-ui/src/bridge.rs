@@ -97,6 +97,7 @@ pub enum UiAction {
 pub struct UiSnapshot {
     pub daemon_online: bool,
     pub status_available: bool,
+    pub status_error: Option<String>,
     pub daemon_pid: Option<u32>,
     pub daemon_version: Option<String>,
     pub compositor_online: bool,
@@ -112,6 +113,23 @@ pub struct UiSnapshot {
 }
 
 impl UiSnapshot {
+    fn update_guest_status(&mut self, view: Option<guard::DaemonView>) {
+        self.live_status.clear();
+        self.status_available = false;
+        self.status_error = None;
+        match view {
+            Some(guard::DaemonView::Online(guests)) => {
+                self.status_available = true;
+                self.live_status
+                    .extend(guests.into_iter().map(|g| (g.id.clone(), g)));
+            }
+            Some(guard::DaemonView::Unknown(reason) | guard::DaemonView::Offline(reason)) => {
+                self.status_error = Some(reason);
+            }
+            None => {}
+        }
+    }
+
     pub fn can_start(&self, id: &str) -> bool {
         self.daemon_online
             && self.status_available
@@ -661,17 +679,7 @@ fn refresh_snapshot(paths: &FerroPaths, socket_name: &str, state: &Arc<Mutex<UiS
             _ => (false, None, None),
         };
 
-    let mut live_status = HashMap::new();
-    let mut status_available = false;
-    if daemon_online
-        && let Ok(DaemonResponse::InstanceList { instances: running }) =
-            send_daemon_request(&paths.daemon_socket(), &DaemonRequest::ListInstances)
-    {
-        status_available = true;
-        for st in running {
-            live_status.insert(st.id.clone(), st);
-        }
-    }
+    let view = daemon_online.then(|| guard::query_daemon(&paths.daemon_socket(), QUERY_TIMEOUT));
 
     let compositor_online = wayland_socket_path(socket_name)
         .map(|sock| wayland::probe_socket(&sock).is_ok())
@@ -681,13 +689,12 @@ fn refresh_snapshot(paths: &FerroPaths, socket_name: &str, state: &Arc<Mutex<UiS
 
     if let Ok(mut g) = state.lock() {
         g.daemon_online = daemon_online;
-        g.status_available = status_available;
+        g.update_guest_status(view);
         g.daemon_pid = daemon_pid;
         g.daemon_version = daemon_version;
         g.compositor_online = compositor_online;
         g.has_arm64_overlay = has_arm64_overlay;
         g.instances = instances;
-        g.live_status = live_status;
         g.templates = templates;
         g.images = images;
         g.last_refresh = Some(Instant::now());
@@ -951,6 +958,26 @@ mod tests {
             wayland_socket: None,
             metrics: InstanceMetrics::default(),
         }
+    }
+
+    #[test]
+    fn ownership_scan_failure_blocks_launch_and_keeps_recovery_advice_until_refresh() {
+        let mut snap = UiSnapshot {
+            daemon_online: true,
+            ..Default::default()
+        };
+        snap.update_guest_status(Some(guard::DaemonView::Online(vec![status(
+            "a",
+            InstanceState::Running,
+        )])));
+        let advice = "Cannot check guest ownership. Save progress and retry after reboot.";
+        snap.update_guest_status(Some(guard::DaemonView::Unknown(advice.into())));
+        assert_eq!(snap.status_error.as_deref(), Some(advice));
+        assert!(snap.live_status.is_empty());
+        assert!(!snap.can_start("a"));
+        snap.update_guest_status(Some(guard::DaemonView::Online(vec![])));
+        assert!(snap.status_error.is_none());
+        assert!(snap.can_start("a"));
     }
 
     #[test]
