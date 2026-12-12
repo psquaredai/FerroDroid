@@ -1,0 +1,16 @@
+# Managed by FerroDroid (contrib/systemd.sh)
+[Unit]
+Description=FerroDroid Android container engine
+Requires=ferrodroidd.socket
+After=ferrodroidd.socket local-fs.target
+RequiresMountsFor="@DATA_DIR@"
+
+[Service]
+Type=exec
+# Accept=no gives the daemon the listening socket, not an individual connection.
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+ExecStart=:/usr/local/libexec/ferrodroidd --systemd-socket --allow-user @UID@ --data-dir "@DATA_DIR@"
+# The daemon cannot recover guest ownership after a crash. Never restart in a loop.
+Restart=no

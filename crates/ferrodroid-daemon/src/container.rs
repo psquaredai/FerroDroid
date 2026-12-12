@@ -1,0 +1,2872 @@
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use ferrodroid_core::{
+    BackendKind, EmulatorBackend, FerroPaths, InstanceConfig, InstanceMetrics, InstanceState,
+    InstanceStatus, ResourceLimits, validation,
+};
+use ferrodroid_images::ImageStore;
+use nix::errno::Errno;
+use nix::fcntl::OFlag;
+use nix::mount::{MntFlags, MsFlags, mount, umount2};
+use nix::sched::{CloneFlags, unshare};
+use nix::sys::signal::{Signal, kill};
+use nix::sys::wait::{WaitStatus, waitpid};
+use nix::unistd::{ForkResult, Pid, fork, pivot_root, sethostname};
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+use crate::cgroups::{self, InstanceCgroup, NamespacePss};
+use crate::{binderfs, net, overlayfs, props};
+
+/// Number of distinct container IPs (`10.177.0.<slot % 250 + 2>`); slots that share an IP
+/// share one reservation.
+const IP_SLOT_COUNT: u16 = 250;
+
+// ---------------------------------------------------------------------------------------------
+// Process identity
+// ---------------------------------------------------------------------------------------------
+
+/// A PID plus its kernel start time, so a recycled PID is never mistaken for the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ProcIdentity {
+    pub pid: u32,
+    pub start_ticks: u64,
+}
+
+impl ProcIdentity {
+    /// Reads `/proc/<pid>/stat`; `None` if the process is gone, a zombie or unreadable.
+    fn capture(proc_root: &Path, pid: u32) -> Option<Self> {
+        let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+        let (state, start_ticks) = parse_proc_stat(&stat)?;
+        if matches!(state, 'Z' | 'X' | 'x') {
+            return None;
+        }
+        Some(Self { pid, start_ticks })
+    }
+
+    fn is_alive(&self, proc_root: &Path) -> bool {
+        Self::capture(proc_root, self.pid).is_some_and(|now| now == *self)
+    }
+}
+
+/// Returns `(state, starttime)` from a `/proc/<pid>/stat` line. The command name may contain
+/// spaces and parentheses, so parsing starts after the last `)`.
+fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    // Field 3 is the state, field 22 the start time: 18 more fields after field 4.
+    let start_ticks = fields.nth(18)?.parse().ok()?;
+    Some((state, start_ticks))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host abstraction
+// ---------------------------------------------------------------------------------------------
+
+struct RootfsRequest {
+    system_img: PathBuf,
+    vendor_img: PathBuf,
+    shared_base: PathBuf,
+    extra_lowers: Vec<PathBuf>,
+    upper: PathBuf,
+    work: PathBuf,
+    merged: PathBuf,
+}
+
+/// Keep the verified inodes open across fork until the bind mounts are installed.
+/// A desktop socket may be renamed or replaced while a start waits for the slot.
+struct DesktopSockets {
+    display_name: String,
+    wayland: std::fs::File,
+    pulse: Option<std::fs::File>,
+}
+
+impl DesktopSockets {
+    fn open(path: &str, peer_uid: u32) -> Result<Self> {
+        let display_name =
+            crate::validate::validate_wayland_socket(path, peer_uid).map_err(anyhow::Error::msg)?;
+        let path = Path::new(&display_name);
+        let wayland = Self::socket_file(path, (peer_uid != 0).then_some(peer_uid))?;
+        let owner = wayland.metadata()?.uid();
+        let pulse_path = path.with_file_name("pulse").join("native");
+        let pulse = match Self::socket_file(&pulse_path, Some(owner)) {
+            Ok(socket) => Some(socket),
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(err) => {
+                warn!(%err, "skipping unavailable audio socket");
+                None
+            }
+        };
+        Ok(Self {
+            display_name,
+            wayland,
+            pulse,
+        })
+    }
+
+    fn socket_file(path: &Path, owner: Option<u32>) -> Result<std::fs::File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_socket() || owner.is_some_and(|uid| meta.uid() != uid) {
+            bail!("invalid desktop socket type or owner at {}", path.display());
+        }
+        Ok(file)
+    }
+
+    fn fd_path(file: &std::fs::File) -> String {
+        format!("/proc/self/fd/{}", file.as_raw_fd())
+    }
+
+    /// An inherited file still references the parent's mount. MS_BIND needs a
+    /// source on a mount in the child's namespace. Reopen there and compare
+    /// against the still-pinned inode before using the child-local descriptor.
+    fn reopen_for_mount(path: &Path, pinned: &std::fs::File) -> Result<std::fs::File> {
+        let expected = pinned.metadata()?;
+        let local = Self::socket_file(path, Some(expected.uid()))?;
+        let actual = local.metadata()?;
+        if (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+            bail!("desktop socket changed before mount: {}", path.display());
+        }
+        Ok(local)
+    }
+}
+
+struct ContainerSpawnSpec {
+    instance_id: String,
+    rootfs_mount: PathBuf,
+    data_dir: PathBuf,
+    binderfs_mount: PathBuf,
+    props_file: PathBuf,
+    desktop: Option<DesktopSockets>,
+}
+
+/// Every privileged side effect of the lifecycle. Release operations must be idempotent:
+/// releasing something that is already gone succeeds. The production implementation is
+/// `LinuxHost`; tests substitute simulated resources.
+trait ContainerHost: Send + Sync + 'static {
+    fn check_privileges(&self) -> Result<()>;
+    fn ensure_not_orphaned(&self, instance_id: &str) -> Result<()>;
+    fn resolve_image(&self, image_name: &str) -> Result<(PathBuf, PathBuf)>;
+    fn mount_layered_data(
+        &self,
+        base: &Path,
+        upper: &Path,
+        work: &Path,
+        merged: &Path,
+    ) -> Result<()>;
+    fn unmount_layered_data(&self, merged: &Path) -> Result<()>;
+    fn mount_rootfs(&self, request: &RootfsRequest) -> Result<()>;
+    fn unmount_rootfs(&self, merged: &Path) -> Result<()>;
+    fn setup_binderfs(&self, mount_point: &Path) -> Result<()>;
+    fn teardown_binderfs(&self, mount_point: &Path) -> Result<()>;
+    fn create_cgroup(&self, instance_id: &str, limits: &ResourceLimits) -> Result<()>;
+    fn remove_cgroup(&self, instance_id: &str) -> Result<()>;
+    fn kill_cgroup(&self, instance_id: &str) -> Result<()>;
+    fn set_frozen(&self, instance_id: &str, frozen: bool) -> Result<()>;
+    fn is_frozen(&self, instance_id: &str) -> bool;
+    fn spawn_init(&self, spec: &ContainerSpawnSpec, timeout: Duration) -> Result<ProcIdentity>;
+    fn pid_namespace(&self, process: &ProcIdentity) -> Option<PathBuf>;
+    fn attach_network(&self, config: &InstanceConfig, pid: u32) -> Result<()>;
+    fn detach_network(&self, slot: u16) -> Result<()>;
+    fn is_alive(&self, process: &ProcIdentity) -> bool;
+    fn signal(&self, process: &ProcIdentity, signal: Signal) -> Result<()>;
+    fn namespace_busy(&self, namespace: &Path) -> bool;
+    fn sample_pss(&self, namespaces: &[PathBuf]) -> HashMap<PathBuf, NamespacePss>;
+    fn memory_current_bytes(&self, instance_id: &str) -> u64;
+    fn cpu_usage_usec(&self, instance_id: &str) -> u64;
+    /// Called once the instance is registered as running (inside the Tokio runtime).
+    fn after_start(&self, _instance_id: &str, _process: ProcIdentity) {}
+}
+
+struct LinuxHost {
+    images: ImageStore,
+    proc_root: PathBuf,
+}
+
+impl LinuxHost {
+    fn new(paths: FerroPaths) -> Self {
+        Self {
+            images: ImageStore::new(paths),
+            proc_root: PathBuf::from("/proc"),
+        }
+    }
+}
+
+impl ContainerHost for LinuxHost {
+    fn check_privileges(&self) -> Result<()> {
+        if !nix::unistd::geteuid().is_root() {
+            bail!(
+                "ferrodroidd must run with root privileges (or CAP_SYS_ADMIN/CAP_NET_ADMIN) to mount OverlayFS & binderfs"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_not_orphaned(&self, instance_id: &str) -> Result<()> {
+        cgroups::ensure_not_orphaned(&InstanceCgroup::for_instance(instance_id))
+    }
+
+    fn resolve_image(&self, image_name: &str) -> Result<(PathBuf, PathBuf)> {
+        let image = self.images.get_image(image_name).with_context(|| {
+            format!("base image `{image_name}` not found — import or download an image first")
+        })?;
+        Ok((image.system_img, image.vendor_img))
+    }
+
+    fn mount_layered_data(
+        &self,
+        base: &Path,
+        upper: &Path,
+        work: &Path,
+        merged: &Path,
+    ) -> Result<()> {
+        overlayfs::mount_layered_data(base, upper, work, merged)
+    }
+
+    fn unmount_layered_data(&self, merged: &Path) -> Result<()> {
+        overlayfs::unmount_layered_data(merged)
+    }
+
+    fn mount_rootfs(&self, request: &RootfsRequest) -> Result<()> {
+        overlayfs::mount_instance_rootfs(
+            &request.system_img,
+            &request.vendor_img,
+            &request.shared_base,
+            &request.extra_lowers,
+            &request.upper,
+            &request.work,
+            &request.merged,
+        )
+        .map(|_| ())
+    }
+
+    fn unmount_rootfs(&self, merged: &Path) -> Result<()> {
+        overlayfs::unmount_instance_rootfs(merged)
+    }
+
+    fn setup_binderfs(&self, mount_point: &Path) -> Result<()> {
+        binderfs::setup_instance_binderfs(mount_point).map(|_| ())
+    }
+
+    fn teardown_binderfs(&self, mount_point: &Path) -> Result<()> {
+        binderfs::teardown_instance_binderfs(mount_point)
+    }
+
+    fn create_cgroup(&self, instance_id: &str, limits: &ResourceLimits) -> Result<()> {
+        InstanceCgroup::for_instance(instance_id).create_and_configure(limits)
+    }
+
+    fn remove_cgroup(&self, instance_id: &str) -> Result<()> {
+        InstanceCgroup::for_instance(instance_id).remove()
+    }
+
+    fn kill_cgroup(&self, instance_id: &str) -> Result<()> {
+        InstanceCgroup::for_instance(instance_id).kill_all()
+    }
+
+    fn set_frozen(&self, instance_id: &str, frozen: bool) -> Result<()> {
+        InstanceCgroup::for_instance(instance_id).set_frozen(frozen)
+    }
+
+    fn is_frozen(&self, instance_id: &str) -> bool {
+        InstanceCgroup::for_instance(instance_id).is_frozen()
+    }
+
+    fn spawn_init(&self, spec: &ContainerSpawnSpec, timeout: Duration) -> Result<ProcIdentity> {
+        let procs = InstanceCgroup::for_instance(&spec.instance_id).procs_path();
+        let pid = spawn_android_init(spec, &procs, timeout)?;
+        ProcIdentity::capture(&self.proc_root, pid)
+            .with_context(|| format!("Android init (pid {pid}) exited right after exec"))
+    }
+
+    fn pid_namespace(&self, process: &ProcIdentity) -> Option<PathBuf> {
+        let link =
+            std::fs::read_link(self.proc_root.join(process.pid.to_string()).join("ns/pid")).ok()?;
+        // Re-check identity so the link cannot belong to a recycled PID.
+        process.is_alive(&self.proc_root).then_some(link)
+    }
+
+    fn attach_network(&self, config: &InstanceConfig, pid: u32) -> Result<()> {
+        net::attach_instance_network(
+            config.network.slot,
+            pid,
+            &config.network.ip_address(),
+            &config.device.mac_address,
+        )
+    }
+
+    fn detach_network(&self, slot: u16) -> Result<()> {
+        net::cleanup_instance_network(slot)
+    }
+
+    fn is_alive(&self, process: &ProcIdentity) -> bool {
+        process.is_alive(&self.proc_root)
+    }
+
+    fn signal(&self, process: &ProcIdentity, signal: Signal) -> Result<()> {
+        signal_process(&self.proc_root, process, signal)
+    }
+
+    fn namespace_busy(&self, namespace: &Path) -> bool {
+        cgroups::namespace_has_processes(&self.proc_root, namespace)
+    }
+
+    fn sample_pss(&self, namespaces: &[PathBuf]) -> HashMap<PathBuf, NamespacePss> {
+        cgroups::sample_namespace_pss(&self.proc_root, namespaces)
+    }
+
+    fn memory_current_bytes(&self, instance_id: &str) -> u64 {
+        InstanceCgroup::for_instance(instance_id).read_memory_current_bytes()
+    }
+
+    fn cpu_usage_usec(&self, instance_id: &str) -> u64 {
+        InstanceCgroup::for_instance(instance_id).read_cpu_usage_usec()
+    }
+
+    fn after_start(&self, instance_id: &str, process: ProcIdentity) {
+        // Android 13's `init` (`keychords.cpp`) watches `/dev/input` via inotify and opens
+        // Waydroid's newly created `wl_*_events` FIFOs without O_NONBLOCK, pausing PID 1 in
+        // `wait_for_partner`. Briefly opening the write end once the FIFOs appear unblocks
+        // `init` automatically so every boot completes in ~6-9 seconds without intervention.
+        let proc_root = self.proc_root.clone();
+        let instance = instance_id.to_string();
+        tokio::spawn(async move {
+            let pid_str = process.pid.to_string();
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                if !process.is_alive(&proc_root) {
+                    return;
+                }
+                let ok = tokio::process::Command::new("nsenter")
+                    .args([
+                        "-t",
+                        &pid_str,
+                        "-m",
+                        "-p",
+                        "--",
+                        "/system/bin/sh",
+                        "-c",
+                        "[ -p /dev/input/wl_touch_events ] && for p in /dev/input/wl_*_events; do (exec 3>\"$p\" &) ; done",
+                    ])
+                    .status()
+                    .await
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if ok {
+                    info!(instance = %instance, "unblocked Android init /dev/input FIFOs automatically");
+                    return;
+                }
+            }
+        });
+    }
+}
+
+/// Signals exactly the recorded process. A pidfd pins the process, then the identity is
+/// re-checked, so a recycled PID never receives the signal. A process that is already gone
+/// counts as success.
+fn signal_process(proc_root: &Path, process: &ProcIdentity, signal: Signal) -> Result<()> {
+    let raw_pid = libc::pid_t::try_from(process.pid).context("PID out of range")?;
+    // SAFETY: pidfd_open takes no pointers; the return value is checked below.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0) };
+    if fd < 0 {
+        let errno = Errno::last();
+        if errno == Errno::ESRCH || !process.is_alive(proc_root) {
+            return Ok(());
+        }
+        // Kernel without pidfd support: identity was checked right before kill.
+        return match kill(Pid::from_raw(raw_pid), signal) {
+            Ok(()) | Err(Errno::ESRCH) => Ok(()),
+            Err(errno) => {
+                Err(errno).with_context(|| format!("failed to send {signal} to pid {raw_pid}"))
+            }
+        };
+    }
+    let fd = i32::try_from(fd).context("pidfd out of range")?;
+    // SAFETY: `fd` is a freshly opened descriptor owned by nobody else.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if !process.is_alive(proc_root) {
+        return Ok(());
+    }
+    // SAFETY: valid pidfd, null siginfo and zero flags as documented for pidfd_send_signal.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            signal as libc::c_int,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if rc < 0 {
+        let errno = Errno::last();
+        if errno != Errno::ESRCH {
+            return Err(errno).with_context(|| format!("failed to send {signal} to pid {raw_pid}"));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    /// Time between SIGTERM and escalation to SIGKILL for a graceful stop.
+    stop_grace: Duration,
+    /// Upper bound for the kernel to confirm a killed container is gone.
+    kill_confirm: Duration,
+    freeze_confirm: Duration,
+    poll: Duration,
+    exit_monitor: Duration,
+    spawn_timeout: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            stop_grace: Duration::from_secs(3),
+            kill_confirm: Duration::from_secs(10),
+            freeze_confirm: Duration::from_secs(3),
+            poll: Duration::from_millis(50),
+            exit_monitor: Duration::from_secs(1),
+            spawn_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Starting,
+    Running,
+    Stopping,
+    /// Start rollback, stop or exit cleanup did not finish. The entry keeps its slot and the
+    /// remaining resources until a later `stop` releases them.
+    Failed,
+}
+
+impl Phase {
+    fn label(self) -> &'static str {
+        match self {
+            Phase::Starting => "starting",
+            Phase::Running => "running",
+            Phase::Stopping => "stopping",
+            Phase::Failed => "failed",
+        }
+    }
+}
+
+/// What an instance currently owns on the host. Fields are set right after acquisition and
+/// cleared only after a confirmed release.
+#[derive(Debug, Clone, Default)]
+struct Resources {
+    layered_data: Option<PathBuf>,
+    rootfs: Option<PathBuf>,
+    binderfs: Option<PathBuf>,
+    props_file: Option<PathBuf>,
+    cgroup: bool,
+    network: Option<u16>,
+    process: Option<ProcIdentity>,
+    pid_namespace: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+struct Entry {
+    config: InstanceConfig,
+    generation: u64,
+    phase: Phase,
+    resources: Resources,
+    wayland_socket: Option<String>,
+    last_error: Option<String>,
+}
+
+struct Snapshot {
+    config: InstanceConfig,
+    phase: Phase,
+    process: Option<ProcIdentity>,
+    pid_namespace: Option<PathBuf>,
+    cgroup: bool,
+    wayland_socket: Option<String>,
+}
+
+struct Inner {
+    paths: FerroPaths,
+    host: Arc<dyn ContainerHost>,
+    timing: Timing,
+    /// Short critical sections only; never held across `.await` or host I/O.
+    registry: Mutex<HashMap<String, Entry>>,
+    /// One async mutex per instance ID serializes start/stop/freeze/thaw/exit cleanup.
+    op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    next_generation: AtomicU64,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct OpGuard<'a> {
+    inner: &'a Inner,
+    id: String,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for OpGuard<'_> {
+    fn drop(&mut self) {
+        self.guard.take();
+        let mut locks = lock(&self.inner.op_locks);
+        if locks
+            .get(&self.id)
+            .is_some_and(|mutex| Arc::strong_count(mutex) == 1)
+        {
+            locks.remove(&self.id);
+        }
+    }
+}
+
+/// Linux shared-kernel container backend implementing `EmulatorBackend`.
+/// Provides ultra-low RAM overhead (~200-400 MB idle) and native DMA-BUF GPU sharing.
+///
+/// Lifecycle guarantees:
+/// - operations on one instance ID run strictly one after another;
+/// - a network slot (and the IP derived from it) belongs to at most one instance from the
+///   start request until its resources are confirmed released;
+/// - a failed start rolls back everything it acquired; a stop only reports success once the
+///   container's processes are gone and its mounts, cgroup and veth are released;
+/// - an unexpected exit of Android `init` is detected and cleaned up the same way.
+pub struct LinuxContainerBackend {
+    inner: Arc<Inner>,
+}
+
+impl LinuxContainerBackend {
+    pub fn new(paths: FerroPaths) -> Self {
+        let host = Arc::new(LinuxHost::new(paths.clone()));
+        Self::with_host(paths, host, Timing::default())
+    }
+
+    fn with_host(paths: FerroPaths, host: Arc<dyn ContainerHost>, timing: Timing) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                paths,
+                host,
+                timing,
+                registry: Mutex::new(HashMap::new()),
+                op_locks: Mutex::new(HashMap::new()),
+                next_generation: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    pub async fn start_for_peer(
+        &self,
+        config: &InstanceConfig,
+        wayland_socket: Option<&str>,
+        peer_uid: u32,
+    ) -> Result<InstanceStatus> {
+        let inner = Arc::clone(&self.inner);
+        let config = config.clone();
+        let desktop = wayland_socket
+            .map(|name| DesktopSockets::open(name, peer_uid))
+            .transpose()?;
+        detached(async move { inner.start(config, desktop).await }).await
+    }
+
+    pub async fn exec_in_instance(
+        &self,
+        instance_id: &str,
+        args: &[String],
+    ) -> Result<(i32, String, String)> {
+        if args.is_empty() {
+            bail!("exec command cannot be empty");
+        }
+        let process = {
+            let registry = lock(&self.inner.registry);
+            let Some(entry) = registry.get(instance_id) else {
+                bail!("instance `{instance_id}` is not running");
+            };
+            if entry.phase != Phase::Running {
+                bail!("instance `{instance_id}` is {}", entry.phase.label());
+            }
+            entry.resources.process
+        };
+        let Some(process) = process.filter(|p| self.inner.host.is_alive(p)) else {
+            bail!("instance `{instance_id}` init process is no longer alive");
+        };
+
+        let pid_str = process.pid.to_string();
+        let output = tokio::process::Command::new("nsenter")
+            .args(["-t", &pid_str, "-m", "-p", "-u", "-i", "-n", "--"])
+            .args(args)
+            .env("PATH", "/system/bin:/vendor/bin:/sbin")
+            .env("ANDROID_ROOT", "/system")
+            .env("ANDROID_DATA", "/data")
+            .output()
+            .await
+            .context("failed to invoke nsenter")?;
+
+        let code = output.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        Ok((code, stdout, stderr))
+    }
+}
+
+/// Runs a lifecycle operation as its own task so a dropped RPC future can never abandon it
+/// halfway (for example between acquiring and recording a mount).
+async fn detached<T, F>(future: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    tokio::spawn(future)
+        .await
+        .map_err(|err| anyhow!("lifecycle task failed: {err}"))?
+}
+
+#[async_trait]
+impl EmulatorBackend for LinuxContainerBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::LinuxContainer
+    }
+
+    async fn start(
+        &self,
+        config: &InstanceConfig,
+        wayland_socket: Option<&str>,
+    ) -> Result<InstanceStatus> {
+        self.start_for_peer(config, wayland_socket, nix::unistd::geteuid().as_raw())
+            .await
+    }
+
+    async fn stop(&self, instance_id: &str, force: bool) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let id = instance_id.to_string();
+        detached(async move { inner.stop(id, force).await }).await
+    }
+
+    async fn freeze(&self, instance_id: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let id = instance_id.to_string();
+        detached(async move { inner.set_frozen(id, true).await }).await?;
+        info!(instance = instance_id, "froze Android container (0% CPU)");
+        Ok(())
+    }
+
+    async fn thaw(&self, instance_id: &str) -> Result<()> {
+        let inner = Arc::clone(&self.inner);
+        let id = instance_id.to_string();
+        detached(async move { inner.set_frozen(id, false).await }).await?;
+        info!(instance = instance_id, "thawed Android container");
+        Ok(())
+    }
+
+    async fn status(&self, instance_id: &str) -> Result<InstanceStatus> {
+        self.inner.status_of(instance_id).await
+    }
+
+    async fn list_statuses(&self) -> Result<Vec<InstanceStatus>> {
+        let snapshots = self.inner.snapshots(None);
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || inner.build_statuses(snapshots))
+            .await
+            .map_err(|err| anyhow!("status sampling failed: {err}"))
+    }
+}
+
+impl Inner {
+    async fn lock_op(&self, id: &str) -> OpGuard<'_> {
+        let mutex = {
+            let mut locks = lock(&self.op_locks);
+            Arc::clone(locks.entry(id.to_string()).or_default())
+        };
+        let guard = mutex.lock_owned().await;
+        OpGuard {
+            inner: self,
+            id: id.to_string(),
+            guard: Some(guard),
+        }
+    }
+
+    fn with_entry<R>(
+        &self,
+        id: &str,
+        generation: u64,
+        f: impl FnOnce(&mut Entry) -> R,
+    ) -> Option<R> {
+        let mut registry = lock(&self.registry);
+        registry
+            .get_mut(id)
+            .filter(|entry| entry.generation == generation)
+            .map(f)
+    }
+
+    fn record(&self, id: &str, generation: u64, f: impl FnOnce(&mut Resources)) {
+        self.with_entry(id, generation, |entry| f(&mut entry.resources));
+    }
+
+    fn phase_of(&self, id: &str, generation: u64) -> Option<Phase> {
+        self.with_entry(id, generation, |entry| entry.phase)
+    }
+
+    fn remove_entry(&self, id: &str, generation: u64) {
+        let mut registry = lock(&self.registry);
+        if registry
+            .get(id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            registry.remove(id);
+        }
+    }
+
+    fn mark_failed(&self, id: &str, generation: u64, err: &anyhow::Error) {
+        self.with_entry(id, generation, |entry| {
+            entry.phase = Phase::Failed;
+            entry.last_error = Some(format!("{err:#}"));
+        });
+    }
+
+    /// Atomically claims the instance ID and its network slot.
+    fn reserve(&self, config: &InstanceConfig, wayland_socket: Option<&str>) -> Result<u64> {
+        let mut registry = lock(&self.registry);
+        if let Some(existing) = registry.get(&config.id) {
+            if existing.phase == Phase::Failed {
+                bail!(
+                    "instance `{}` still holds resources from an earlier failure ({}); run stop to retry the cleanup first",
+                    config.id,
+                    existing.last_error.as_deref().unwrap_or("unknown error")
+                );
+            }
+            match existing.resources.process {
+                Some(process) => bail!(
+                    "instance `{}` is already {} (pid {})",
+                    config.id,
+                    existing.phase.label(),
+                    process.pid
+                ),
+                None => bail!(
+                    "instance `{}` is already {}",
+                    config.id,
+                    existing.phase.label()
+                ),
+            }
+        }
+
+        let key = slot_key(config.network.slot);
+        if let Some((owner, _)) = registry
+            .iter()
+            .find(|(_, entry)| slot_key(entry.config.network.slot) == key)
+        {
+            bail!(
+                "network slot {} (IP {}) is already reserved by instance `{owner}`",
+                config.network.slot,
+                config.network.ip_address()
+            );
+        }
+
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        registry.insert(
+            config.id.clone(),
+            Entry {
+                config: config.clone(),
+                generation,
+                phase: Phase::Starting,
+                resources: Resources::default(),
+                wayland_socket: wayland_socket.map(str::to_string),
+                last_error: None,
+            },
+        );
+        Ok(generation)
+    }
+
+    async fn start(
+        self: Arc<Self>,
+        config: InstanceConfig,
+        desktop: Option<DesktopSockets>,
+    ) -> Result<InstanceStatus> {
+        validate_instance_id(&config.id)?;
+        validate_slot(config.network.slot)?;
+        self.host.check_privileges()?;
+
+        let id = config.id.clone();
+        let _op = self.lock_op(&id).await;
+        let generation =
+            self.reserve(&config, desktop.as_ref().map(|d| d.display_name.as_str()))?;
+
+        let worker = Arc::clone(&self);
+        let outcome =
+            tokio::task::spawn_blocking(move || worker.bring_up(&config, generation, desktop))
+                .await
+                .unwrap_or_else(|err| Err(anyhow!("container start task panicked: {err}")));
+
+        match outcome {
+            Ok(process) => {
+                self.with_entry(&id, generation, |entry| entry.phase = Phase::Running);
+                self.host.after_start(&id, process);
+                spawn_exit_monitor(&self, id.clone(), generation, process);
+                let status = self.status_of(&id).await?;
+                info!(
+                    instance = %id,
+                    pid = process.pid,
+                    ip = %status.ip_address,
+                    "started FerroDroid Android container"
+                );
+                Ok(status)
+            }
+            Err(err) => {
+                warn!(instance = %id, err = %format!("{err:#}"), "start failed, rolling back");
+                match self.reclaim(&id, generation, true).await {
+                    Ok(()) => {
+                        self.remove_entry(&id, generation);
+                        Err(err.context(format!(
+                            "failed to start instance `{id}`; all acquired resources were released"
+                        )))
+                    }
+                    Err(rollback) => {
+                        self.mark_failed(&id, generation, &rollback);
+                        Err(err.context(format!(
+                            "failed to start instance `{id}`; rollback incomplete ({rollback:#}), its network slot and remaining resources stay reserved until stop succeeds"
+                        )))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acquires all host resources in order, recording each one as soon as it exists so a
+    /// rollback (even after a panic) knows exactly what to release.
+    fn bring_up(
+        &self,
+        config: &InstanceConfig,
+        generation: u64,
+        desktop: Option<DesktopSockets>,
+    ) -> Result<ProcIdentity> {
+        let id = config.id.as_str();
+        self.host.ensure_not_orphaned(id)?;
+        let (system_img, vendor_img) = self.host.resolve_image(&config.image_name)?;
+
+        // Choose either Game-Template layered OverlayFS `/data` OR standalone `/data`.
+        let data_dir = if let Some(template) = &config.data_template {
+            let merged = self.paths.instance_data_merged(id);
+            self.host.mount_layered_data(
+                &self.paths.template_data_base(template),
+                &self.paths.instance_data_upper(id),
+                &self.paths.instance_data_work(id),
+                &merged,
+            )?;
+            self.record(id, generation, |r| r.layered_data = Some(merged.clone()));
+            merged
+        } else {
+            let standalone = self.paths.instance_data_dir(id);
+            std::fs::create_dir_all(&standalone)
+                .with_context(|| format!("failed to create {}", standalone.display()))?;
+            standalone
+        };
+
+        // 1. Mount shared RO image + per-instance OverlayFS.
+        let rootfs = self.paths.instance_rootfs_mount(id);
+        let extra_lowers = select_translation_overlays(&self.paths, config);
+        let houdini = extra_lowers.iter().any(|path| path.ends_with("libhoudini"));
+        self.host.mount_rootfs(&RootfsRequest {
+            system_img,
+            vendor_img,
+            shared_base: self
+                .paths
+                .runtime_dir
+                .join("base-images")
+                .join(&config.image_name),
+            extra_lowers,
+            upper: self.paths.instance_overlay_upper(id),
+            work: self.paths.instance_overlay_work(id),
+            merged: rootfs.clone(),
+        })?;
+        self.record(id, generation, |r| r.rootfs = Some(rootfs.clone()));
+
+        // 2. Mount isolated private binderfs and allocate binder/hwbinder/vndbinder.
+        let binder_mount = self.paths.instance_binderfs_mount(id);
+        self.host.setup_binderfs(&binder_mount)?;
+        self.record(id, generation, |r| r.binderfs = Some(binder_mount.clone()));
+
+        // 3. Write per-instance Android properties to runtime dir; bind-mounted over
+        //    `/vendor/waydroid.prop` inside the container (since `/vendor` is shared RO!).
+        let inst_runtime = self.paths.runtime_dir.join("instances").join(id);
+        std::fs::create_dir_all(&inst_runtime)
+            .with_context(|| format!("failed to create {}", inst_runtime.display()))?;
+        let props_file = inst_runtime.join("waydroid.prop");
+        let wayland_fd = desktop
+            .as_ref()
+            .map(|d| DesktopSockets::fd_path(&d.wayland));
+        let has_pulse = desktop.as_ref().is_some_and(|d| d.pulse.is_some());
+        let android_props =
+            props::build_android_props(config, wayland_fd.as_deref(), has_pulse, houdini);
+        self.record(id, generation, |r| r.props_file = Some(props_file.clone()));
+        props::write_props_file(&props_file, &android_props)?;
+
+        // 4. Create cgroups v2 slice & resource limits (recorded first: creation may fail
+        //    after the directory exists, and removing a missing cgroup is harmless).
+        self.record(id, generation, |r| r.cgroup = true);
+        self.host.create_cgroup(id, &config.resources)?;
+
+        // 5. Spawn isolated Android container process inside new PID/Mount/UTS/IPC/Net
+        //    namespaces. It joins the cgroup before /init executes.
+        let process = self.host.spawn_init(
+            &ContainerSpawnSpec {
+                instance_id: id.to_string(),
+                rootfs_mount: rootfs,
+                data_dir,
+                binderfs_mount: binder_mount,
+                props_file,
+                desktop,
+            },
+            self.timing.spawn_timeout,
+        )?;
+        let namespace = self.host.pid_namespace(&process);
+        self.record(id, generation, |r| {
+            r.process = Some(process);
+            r.pid_namespace = namespace;
+        });
+
+        // 6. Isolated network namespace. Failure is tolerated (headless instance); a partial
+        //    veth is removed by `net` itself and the slot stays owned by this instance.
+        self.record(id, generation, |r| r.network = Some(config.network.slot));
+        if let Err(err) = self.host.attach_network(config, process.pid) {
+            warn!(err = %format!("{err:#}"), instance = %id, "container network setup failed (continuing headless)");
+        }
+
+        if !self.host.is_alive(&process) {
+            bail!("Android init (pid {}) exited during startup", process.pid);
+        }
+        Ok(process)
+    }
+
+    async fn stop(self: Arc<Self>, id: String, force: bool) -> Result<()> {
+        let _op = self.lock_op(&id).await;
+        let generation = {
+            let mut registry = lock(&self.registry);
+            let Some(entry) = registry.get_mut(&id) else {
+                bail!("instance `{id}` is not running");
+            };
+            entry.phase = Phase::Stopping;
+            entry.generation
+        };
+
+        match self.reclaim(&id, generation, force).await {
+            Ok(()) => {
+                self.remove_entry(&id, generation);
+                info!(instance = %id, "stopped and cleaned up Android container");
+                Ok(())
+            }
+            Err(err) => {
+                self.mark_failed(&id, generation, &err);
+                Err(err.context(format!(
+                    "instance `{id}` was not stopped cleanly; it keeps its network slot and remaining resources until a later stop succeeds"
+                )))
+            }
+        }
+    }
+
+    async fn set_frozen(self: Arc<Self>, id: String, frozen: bool) -> Result<()> {
+        let _op = self.lock_op(&id).await;
+        let verb = if frozen { "frozen" } else { "thawed" };
+        let process = {
+            let registry = lock(&self.registry);
+            let Some(entry) = registry.get(&id) else {
+                bail!("instance `{id}` is not running");
+            };
+            if entry.phase != Phase::Running || !entry.resources.cgroup {
+                bail!(
+                    "instance `{id}` is {} and cannot be {verb}",
+                    entry.phase.label()
+                );
+            }
+            entry.resources.process
+        };
+        if !process.is_some_and(|p| self.host.is_alive(&p)) {
+            bail!("instance `{id}` is not running (Android init has exited)");
+        }
+        self.host.set_frozen(&id, frozen)?;
+        let confirmed = self
+            .wait_until(self.timing.freeze_confirm, || {
+                self.host.is_frozen(&id) == frozen
+            })
+            .await;
+        if !confirmed {
+            bail!(
+                "instance `{id}` was not confirmed {verb} within {:?}",
+                self.timing.freeze_confirm
+            );
+        }
+        Ok(())
+    }
+
+    /// Stops the container process (if any) with confirmation, then releases every recorded
+    /// resource. On error the entry keeps exactly the resources that are still held.
+    async fn reclaim(self: &Arc<Self>, id: &str, generation: u64, force: bool) -> Result<()> {
+        let Some(mut resources) = self.with_entry(id, generation, |e| e.resources.clone()) else {
+            return Ok(());
+        };
+        if let Some(process) = resources.process {
+            self.terminate(
+                id,
+                process,
+                resources.pid_namespace.as_deref(),
+                resources.cgroup,
+                force,
+            )
+            .await?;
+            resources.process = None;
+            resources.pid_namespace = None;
+            self.record(id, generation, |r| {
+                r.process = None;
+                r.pid_namespace = None;
+            });
+        }
+
+        let worker = Arc::clone(self);
+        let owned_id = id.to_string();
+        let (remaining, errors) =
+            tokio::task::spawn_blocking(move || worker.teardown(&owned_id, resources))
+                .await
+                .map_err(|err| anyhow!("teardown task failed: {err}"))?;
+        self.record(id, generation, |r| *r = remaining);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(anyhow!("cleanup incomplete: {}", errors.join("; ")))
+        }
+    }
+
+    async fn terminate(
+        &self,
+        id: &str,
+        process: ProcIdentity,
+        namespace: Option<&Path>,
+        has_cgroup: bool,
+        force: bool,
+    ) -> Result<()> {
+        let host = &self.host;
+        if host.is_alive(&process) {
+            // Frozen tasks cannot act on SIGTERM; SIGKILL works either way. Thaw even if a
+            // freeze was only requested and not yet confirmed.
+            if has_cgroup && let Err(err) = host.set_frozen(id, false) {
+                warn!(err = %format!("{err:#}"), instance = id, "could not thaw before stop");
+            }
+
+            let mut exited = false;
+            if !force {
+                if let Err(err) = host.signal(&process, Signal::SIGTERM) {
+                    warn!(err = %format!("{err:#}"), instance = id, "SIGTERM failed, escalating");
+                }
+                exited = self
+                    .wait_until(self.timing.stop_grace, || !host.is_alive(&process))
+                    .await;
+            }
+            if !exited {
+                if has_cgroup && let Err(err) = host.kill_cgroup(id) {
+                    warn!(err = %format!("{err:#}"), instance = id, "cgroup.kill failed");
+                }
+                if let Err(err) = host.signal(&process, Signal::SIGKILL) {
+                    warn!(err = %format!("{err:#}"), instance = id, "SIGKILL failed");
+                }
+                let dead = self
+                    .wait_until(self.timing.kill_confirm, || !host.is_alive(&process))
+                    .await;
+                if !dead {
+                    bail!(
+                        "Android init (pid {}) is still alive {:?} after SIGKILL",
+                        process.pid,
+                        self.timing.kill_confirm
+                    );
+                }
+            }
+        }
+
+        // PID 1 is gone, so the kernel kills the rest of the namespace. Wait for it.
+        if let Some(namespace) = namespace {
+            let mut empty = self
+                .wait_until(self.timing.kill_confirm, || !host.namespace_busy(namespace))
+                .await;
+            if !empty && has_cgroup {
+                let _ = host.kill_cgroup(id);
+                empty = self
+                    .wait_until(self.timing.kill_confirm, || !host.namespace_busy(namespace))
+                    .await;
+            }
+            if !empty {
+                bail!(
+                    "processes remain in container PID namespace {}",
+                    namespace.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Releases resources in reverse acquisition order. Returns what is still held plus one
+    /// message per failure. Requires the container process to be gone.
+    fn teardown(&self, id: &str, mut res: Resources) -> (Resources, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut note = |what: &str, result: Result<()>| -> bool {
+            match result {
+                Ok(()) => true,
+                Err(err) => {
+                    errors.push(format!("{what}: {err:#}"));
+                    false
+                }
+            }
+        };
+
+        if let Some(slot) = res.network
+            && note("network", self.host.detach_network(slot))
+        {
+            res.network = None;
+        }
+        if res.cgroup && note("cgroup", self.host.remove_cgroup(id)) {
+            res.cgroup = false;
+        }
+        if let Some(file) = &res.props_file {
+            let removed = match std::fs::remove_file(file) {
+                Ok(()) => Ok(()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(err) => {
+                    Err(err).with_context(|| format!("failed to remove {}", file.display()))
+                }
+            };
+            if note("properties", removed) {
+                res.props_file = None;
+            }
+        }
+        if let Some(mount_point) = &res.binderfs
+            && note("binderfs", self.host.teardown_binderfs(mount_point))
+        {
+            res.binderfs = None;
+        }
+        if let Some(merged) = &res.rootfs
+            && note("rootfs", self.host.unmount_rootfs(merged))
+        {
+            res.rootfs = None;
+        }
+        if let Some(merged) = &res.layered_data
+            && note("data", self.host.unmount_layered_data(merged))
+        {
+            res.layered_data = None;
+        }
+
+        if errors.is_empty() {
+            overlayfs::remove_empty_mount_point(&self.paths.runtime_dir.join("instances").join(id));
+        }
+        (res, errors)
+    }
+
+    async fn wait_until(&self, timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if done() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(self.timing.poll).await;
+        }
+    }
+
+    async fn reclaim_after_exit(
+        self: &Arc<Self>,
+        id: &str,
+        generation: u64,
+        process: ProcIdentity,
+    ) {
+        let _op = self.lock_op(id).await;
+        if self.phase_of(id, generation) != Some(Phase::Running) || self.host.is_alive(&process) {
+            return;
+        }
+        warn!(
+            instance = id,
+            pid = process.pid,
+            "Android init exited unexpectedly, releasing container resources"
+        );
+        self.with_entry(id, generation, |entry| entry.phase = Phase::Stopping);
+        match self.reclaim(id, generation, true).await {
+            Ok(()) => {
+                self.remove_entry(id, generation);
+                info!(instance = id, "cleaned up after unexpected container exit");
+            }
+            Err(err) => {
+                warn!(instance = id, err = %format!("{err:#}"), "cleanup after unexpected exit incomplete");
+                self.mark_failed(id, generation, &err);
+            }
+        }
+    }
+
+    fn snapshots(&self, only: Option<&str>) -> Vec<Snapshot> {
+        let registry = lock(&self.registry);
+        let mut snapshots: Vec<Snapshot> = registry
+            .values()
+            .filter(|entry| only.is_none_or(|id| entry.config.id == id))
+            .map(|entry| Snapshot {
+                config: entry.config.clone(),
+                phase: entry.phase,
+                process: entry.resources.process,
+                pid_namespace: entry.resources.pid_namespace.clone(),
+                cgroup: entry.resources.cgroup,
+                wayland_socket: entry.wayland_socket.clone(),
+            })
+            .collect();
+        drop(registry);
+        snapshots.sort_by(|a, b| a.config.id.cmp(&b.config.id));
+        snapshots
+    }
+
+    async fn status_of(self: &Arc<Self>, id: &str) -> Result<InstanceStatus> {
+        let snapshots = self.snapshots(Some(id));
+        if snapshots.is_empty() {
+            bail!("instance `{id}` is not active in daemon");
+        }
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || inner.build_statuses(snapshots))
+            .await
+            .map_err(|err| anyhow!("status sampling failed: {err}"))?
+            .pop()
+            .ok_or_else(|| anyhow!("instance `{id}` is not active in daemon"))
+    }
+
+    /// Builds statuses from a registry snapshot with exactly one `/proc` PSS scan for all
+    /// instances. Runs outside the registry lock.
+    fn build_statuses(&self, snapshots: Vec<Snapshot>) -> Vec<InstanceStatus> {
+        let alive: Vec<bool> = snapshots
+            .iter()
+            .map(|s| s.process.is_some_and(|p| self.host.is_alive(&p)))
+            .collect();
+        let namespaces: Vec<PathBuf> = snapshots
+            .iter()
+            .zip(&alive)
+            .filter(|(_, alive)| **alive)
+            .filter_map(|(s, _)| s.pid_namespace.clone())
+            .collect();
+        let pss = if namespaces.is_empty() {
+            HashMap::new()
+        } else {
+            self.host.sample_pss(&namespaces)
+        };
+
+        snapshots
+            .into_iter()
+            .zip(alive)
+            .map(|(snap, alive)| {
+                let id = snap.config.id.as_str();
+                let state = match snap.phase {
+                    Phase::Starting => InstanceState::Starting,
+                    Phase::Stopping => InstanceState::Stopping,
+                    Phase::Failed => InstanceState::Failed,
+                    // Exited without a stop request; the exit monitor is releasing it.
+                    Phase::Running if !alive => InstanceState::Failed,
+                    Phase::Running if snap.cgroup && self.host.is_frozen(id) => {
+                        InstanceState::Frozen
+                    }
+                    Phase::Running => InstanceState::Running,
+                };
+                let memory_current_bytes = if alive {
+                    let sample = snap.pid_namespace.as_ref().and_then(|ns| pss.get(ns));
+                    NamespacePss::bytes_or_else(sample, || {
+                        if snap.cgroup {
+                            self.host.memory_current_bytes(id)
+                        } else {
+                            0
+                        }
+                    })
+                } else {
+                    0
+                };
+                InstanceStatus {
+                    id: snap.config.id.clone(),
+                    name: snap.config.name.clone(),
+                    backend: BackendKind::LinuxContainer,
+                    state,
+                    ip_address: snap.config.network.ip_address(),
+                    adb_port: snap.config.network.adb_port(),
+                    wayland_socket: snap.wayland_socket.clone(),
+                    metrics: InstanceMetrics {
+                        memory_current_bytes,
+                        cpu_usage_usec: if snap.cgroup {
+                            self.host.cpu_usage_usec(id)
+                        } else {
+                            0
+                        },
+                        pid: snap.process.filter(|_| alive).map(|p| p.pid),
+                        current_fps: 0.0,
+                    },
+                }
+            })
+            .collect()
+    }
+}
+
+/// Watches one started generation of an instance and reclaims it if `init` dies without a
+/// stop request. Holds only a weak reference so the backend can be dropped.
+fn spawn_exit_monitor(inner: &Arc<Inner>, id: String, generation: u64, process: ProcIdentity) {
+    let weak = Arc::downgrade(inner);
+    let interval = inner.timing.exit_monitor;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(interval).await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            if inner.phase_of(&id, generation) != Some(Phase::Running) {
+                return;
+            }
+            if inner.host.is_alive(&process) {
+                continue;
+            }
+            inner.reclaim_after_exit(&id, generation, process).await;
+            return;
+        }
+    });
+}
+
+fn slot_key(slot: u16) -> u16 {
+    slot % IP_SLOT_COUNT
+}
+
+/// Defensive repeat of the daemon-boundary check: the slot names the veth and the IP.
+fn validate_slot(slot: u16) -> Result<()> {
+    if !validation::SLOT_RANGE.contains(&slot) {
+        bail!(
+            "invalid network slot {slot}: must be within {}..={}",
+            validation::SLOT_RANGE.start(),
+            validation::SLOT_RANGE.end()
+        );
+    }
+    Ok(())
+}
+
+/// Defensive repeat of the daemon-boundary check: the ID becomes part of cgroup, mount and
+/// runtime paths.
+fn validate_instance_id(id: &str) -> Result<()> {
+    validation::validate_instance_id(id).map_err(|message| anyhow!(message))
+}
+
+/// Optional ARM64/ARM32 translation overlay (`libhoudini` preferred when configured,
+/// falling back cleanly to `libndk_translation` or whichever overlay is installed).
+fn select_translation_overlays(paths: &FerroPaths, config: &InstanceConfig) -> Vec<PathBuf> {
+    if !config.enable_arm_translation {
+        return Vec::new();
+    }
+    let wants_houdini = config
+        .extra_props
+        .get("ro.dalvik.vm.native.bridge")
+        .map(|v| v.contains("houdini"))
+        .unwrap_or(true);
+    let houdini_overlay = paths.overlays_dir().join("libhoudini");
+    let libndk_overlay = paths.overlays_dir().join("libndk_translation");
+
+    let chosen = if wants_houdini && houdini_overlay.exists() {
+        Some(houdini_overlay)
+    } else if libndk_overlay.exists() {
+        Some(libndk_overlay)
+    } else if houdini_overlay.exists() {
+        Some(houdini_overlay)
+    } else {
+        None
+    };
+
+    match chosen {
+        Some(overlay) => vec![overlay],
+        None => {
+            warn!(
+                "ARM translation enabled but neither libhoudini nor libndk_translation overlay is installed yet"
+            );
+            Vec::new()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Container process
+// ---------------------------------------------------------------------------------------------
+
+/// Uses a double-fork + `unshare(CLONE_NEWPID | CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWNET)`
+/// so Android `/init` runs as PID 1 inside its isolated namespace and `pivot_root`s cleanly.
+///
+/// The bootstrap child joins the instance cgroup before creating the PID namespace, so `/init`
+/// and all descendants are limited and freezable from the start. A close-on-exec status pipe
+/// confirms the exec: EOF without data means `/init` replaced the child; otherwise the child
+/// reports its setup error and exits. Both waits are bounded by `timeout`.
+fn spawn_android_init(
+    spec: &ContainerSpawnSpec,
+    cgroup_procs: &Path,
+    timeout: Duration,
+) -> Result<u32> {
+    let procs = CString::new(cgroup_procs.as_os_str().as_bytes())
+        .context("cgroup path contains a NUL byte")?;
+    // Close-on-exec so helper processes spawned concurrently never keep these pipes open.
+    let (pid_read, pid_write) =
+        nix::unistd::pipe2(OFlag::O_CLOEXEC).context("failed to create PID pipe")?;
+    let (status_read, status_write) =
+        nix::unistd::pipe2(OFlag::O_CLOEXEC).context("failed to create exec status pipe")?;
+    let deadline = Instant::now() + timeout;
+
+    // SAFETY: Forking from an async process is only safe if the child performs minimal
+    // async-signal-safe / pre-exec setup and exits via `_exit` or `execve`.
+    match unsafe { fork().context("first fork failed")? } {
+        ForkResult::Parent { child } => {
+            drop(pid_write);
+            drop(status_write);
+            let mut buf = [0u8; 4];
+            let read = match read_full(&pid_read, &mut buf, deadline) {
+                Ok(read) => read,
+                Err(err) => {
+                    let _ = kill(child, Signal::SIGKILL);
+                    let _ = waitpid(child, None);
+                    bail!("container bootstrap did not report the /init PID: {err}");
+                }
+            };
+            let bootstrap = waitpid(child, None);
+            if read != buf.len() {
+                bail!(
+                    "container bootstrap exited before launching /init ({})",
+                    describe_bootstrap_exit(bootstrap)
+                );
+            }
+            let init_pid = u32::from_ne_bytes(buf);
+
+            let mut message = Vec::new();
+            match read_to_end_limited(&status_read, &mut message, deadline) {
+                Ok(()) if message.is_empty() => Ok(init_pid),
+                Ok(()) => bail!(
+                    "container setup failed before exec of /init: {}",
+                    String::from_utf8_lossy(&message).trim()
+                ),
+                Err(err) => {
+                    if let Ok(raw) = i32::try_from(init_pid) {
+                        let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+                    }
+                    bail!("container setup did not reach exec of /init: {err}");
+                }
+            }
+        }
+        ForkResult::Child => {
+            drop(pid_read);
+            drop(status_read);
+            if !attach_self_to_cgroup(&procs) {
+                unsafe { libc::_exit(104) };
+            }
+            // Isolate namespaces BEFORE spawning the PID-1 grandchild.
+            let flags = CloneFlags::CLONE_NEWPID
+                | CloneFlags::CLONE_NEWNS
+                | CloneFlags::CLONE_NEWUTS
+                | CloneFlags::CLONE_NEWIPC
+                | CloneFlags::CLONE_NEWNET;
+            if unshare(flags).is_err() {
+                unsafe { libc::_exit(101) };
+            }
+
+            match unsafe { fork() } {
+                Ok(ForkResult::Parent { child: init_pid }) => {
+                    let pid_bytes = (init_pid.as_raw() as u32).to_ne_bytes();
+                    let _ = nix::unistd::write(&pid_write, &pid_bytes);
+                    drop(pid_write);
+                    unsafe { libc::_exit(0) };
+                }
+                Ok(ForkResult::Child) => {
+                    drop(pid_write);
+                    if let Err(err) = container_child_exec(spec) {
+                        let message = format!("{err:#}");
+                        let _ = nix::unistd::write(&status_write, message.as_bytes());
+                        unsafe { libc::_exit(102) };
+                    }
+                    unsafe { libc::_exit(0) };
+                }
+                Err(_) => unsafe { libc::_exit(103) },
+            }
+        }
+    }
+}
+
+fn describe_bootstrap_exit(status: nix::Result<WaitStatus>) -> String {
+    match status {
+        Ok(WaitStatus::Exited(_, 101)) => "creating namespaces failed".to_string(),
+        Ok(WaitStatus::Exited(_, 103)) => "forking /init failed".to_string(),
+        Ok(WaitStatus::Exited(_, 104)) => "joining the instance cgroup failed".to_string(),
+        Ok(other) => format!("{other:?}"),
+        Err(errno) => format!("waitpid failed: {errno}"),
+    }
+}
+
+/// Moves the calling process into a cgroup by writing `0` to its `cgroup.procs`.
+/// Only async-signal-safe libc calls: this runs in a forked child of a threaded process.
+fn attach_self_to_cgroup(procs: &CString) -> bool {
+    // SAFETY: `procs` is a valid NUL-terminated path; the buffer is a static byte string.
+    unsafe {
+        let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return false;
+        }
+        let written = libc::write(fd, b"0".as_ptr().cast(), 1);
+        libc::close(fd);
+        written == 1
+    }
+}
+
+fn wait_readable(fd: &OwnedFd, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let millis = i32::try_from(remaining.as_millis())
+            .unwrap_or(i32::MAX)
+            .max(1);
+        // SAFETY: one valid pollfd for the duration of the call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, millis) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+}
+
+fn read_some(fd: &OwnedFd, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    wait_readable(fd, deadline)?;
+    loop {
+        match nix::unistd::read(fd.as_raw_fd(), buf) {
+            Ok(n) => return Ok(n),
+            Err(Errno::EINTR) => continue,
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+}
+
+/// Reads until `buf` is full or EOF; returns the number of bytes read.
+fn read_full(fd: &OwnedFd, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+    let mut total = 0;
+    while total < buf.len() {
+        let n = read_some(fd, &mut buf[total..], deadline)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+/// Reads until EOF, keeping at most 4 KiB of the message.
+fn read_to_end_limited(fd: &OwnedFd, out: &mut Vec<u8>, deadline: Instant) -> io::Result<()> {
+    let mut chunk = [0u8; 512];
+    loop {
+        let n = read_some(fd, &mut chunk, deadline)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if out.len() < 4096 {
+            out.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+fn container_child_exec(spec: &ContainerSpawnSpec) -> Result<()> {
+    // Prevent mount propagation back to host.
+    mount(
+        None::<&str>,
+        "/",
+        None::<&str>,
+        MsFlags::MS_REC | MsFlags::MS_PRIVATE,
+        None::<&str>,
+    )?;
+
+    let _ = sethostname(&spec.instance_id);
+
+    // Ensure rootfs is a mount point for pivot_root.
+    mount(
+        Some(&spec.rootfs_mount),
+        &spec.rootfs_mount,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )?;
+
+    // Mount persistent /data directory inside container.
+    let container_data = spec.rootfs_mount.join("data");
+    std::fs::create_dir_all(&container_data)?;
+    mount(
+        Some(&spec.data_dir),
+        &container_data,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )?;
+
+    // Bind-mount per-instance properties over read-only `/vendor/waydroid.prop`.
+    let vendor_prop_target = spec.rootfs_mount.join("vendor/waydroid.prop");
+    if vendor_prop_target.exists() {
+        mount(
+            Some(&spec.props_file),
+            &vendor_prop_target,
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )?;
+    }
+
+    // Security & Host-Safety: Neutralize any container init scripts that attempt to register
+    // global kernel `binfmt_misc` rules (which are shared with the host kernel outside a userns).
+    // Android ARM64/ARM32 APK translation runs in-process via `ro.dalvik.vm.native.bridge`
+    // (`libhoudini.so` / `libndk_translation.so`) inside zygote without needing host binfmt_misc.
+    for rel_rc in [
+        "system/etc/init/houdini.rc",
+        "system/etc/init/ndk_translation.rc",
+    ] {
+        let target = spec.rootfs_mount.join(rel_rc);
+        if target.exists() {
+            let _ = mount(
+                Some(Path::new("/dev/null")),
+                &target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_RDONLY,
+                None::<&str>,
+            );
+        }
+    }
+
+    // Prepare /dev tmpfs + essential nodes + pts/shm/socket + isolated binderfs + GPU render node.
+    let dev_dir = spec.rootfs_mount.join("dev");
+    std::fs::create_dir_all(&dev_dir)?;
+    mount(
+        Some("tmpfs"),
+        &dev_dir,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID,
+        Some("mode=755,size=65536k"),
+    )?;
+
+    // Note: Do NOT pre-create `/dev/socket`, `/dev/kmsg`, `/dev/random`, or `/dev/urandom`!
+    // Android 13 `FirstStageMain` creates those itself and aborts on EEXIST.
+    // Pre-create `/dev/input` with mode 0777 so `hwcomposer.waydroid.so` (UID 1000) can create
+    // its `wl_touch_events`, `wl_pointer_events`, and `wl_keyboard_events` FIFOs cleanly.
+    for sub in ["pts", "shm", "input"] {
+        std::fs::create_dir_all(dev_dir.join(sub))?;
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            dev_dir.join("input"),
+            std::fs::Permissions::from_mode(0o777),
+        );
+    }
+    let _ = mount(
+        Some("devpts"),
+        &dev_dir.join("pts"),
+        Some("devpts"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        Some("newinstance,ptmxmode=0666,mode=0620"),
+    );
+    let _ = mount(
+        Some("tmpfs"),
+        &dev_dir.join("shm"),
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some("mode=1777"),
+    );
+    let _ = std::os::unix::fs::symlink("pts/ptmx", dev_dir.join("ptmx"));
+
+    for node in ["null", "zero", "full", "tty", "fuse"] {
+        bind_file(&Path::new("/dev").join(node), &dev_dir.join(node))?;
+    }
+    bind_file(Path::new("/dev/null"), &dev_dir.join("console"))?;
+
+    // Bind isolated per-instance binder nodes directly into /dev/{binder,hwbinder,vndbinder}.
+    for binder_dev in binderfs::ANDROID_BINDER_DEVICES {
+        bind_file(
+            &spec.binderfs_mount.join(binder_dev),
+            &dev_dir.join(binder_dev),
+        )?;
+    }
+
+    // Bind-mount host GPU render node (/dev/dri/renderD128) for Zero-Copy Mesa acceleration.
+    let host_render = Path::new("/dev/dri/renderD128");
+    if host_render.exists() {
+        let container_dri = dev_dir.join("dri");
+        std::fs::create_dir_all(&container_dri)?;
+        bind_file(host_render, &container_dri.join("renderD128"))?;
+    }
+
+    // Bind-mount private nested Wayland socket into `/run/xdg/wayland-0` and `/run/user/1000/wayland-0`,
+    // plus host PipeWire/PulseAudio socket (`pulse/native`) so Android's `audio.primary.waydroid.so`
+    // plays game sound directly through the host audio server.
+    if let Some(desktop) = &spec.desktop {
+        use std::os::unix::fs::PermissionsExt;
+        let display = Path::new(&desktop.display_name);
+        let local_wl = DesktopSockets::reopen_for_mount(display, &desktop.wayland)
+            .context("could not reopen verified Wayland socket in child mount namespace")?;
+        let host_wl = DesktopSockets::fd_path(&local_wl);
+        for rel_dir in ["run/xdg", "run/user/1000"] {
+            let wl_dir = spec.rootfs_mount.join(rel_dir);
+            std::fs::create_dir_all(&wl_dir)?;
+            let _ = std::fs::set_permissions(&wl_dir, std::fs::Permissions::from_mode(0o777));
+            bind_file(Path::new(&host_wl), &wl_dir.join("wayland-0"))
+                .with_context(|| format!("failed to bind Wayland socket under {rel_dir}"))?;
+        }
+
+        if let Some(pulse) = &desktop.pulse
+            && let Ok(local_pulse) = DesktopSockets::reopen_for_mount(
+                &display.with_file_name("pulse").join("native"),
+                pulse,
+            )
+        {
+            let host_pulse_sock = DesktopSockets::fd_path(&local_pulse);
+            for rel_pulse in ["run/xdg/pulse", "run/user/1000/pulse"] {
+                let pulse_dir = spec.rootfs_mount.join(rel_pulse);
+                std::fs::create_dir_all(&pulse_dir)?;
+                let _ =
+                    std::fs::set_permissions(&pulse_dir, std::fs::Permissions::from_mode(0o777));
+                let _ = bind_file(Path::new(&host_pulse_sock), &pulse_dir.join("native"));
+            }
+        }
+    }
+
+    // Pivot root into the Android rootfs.
+    let old_root = spec.rootfs_mount.join(".old_root");
+    std::fs::create_dir_all(&old_root)?;
+    pivot_root(&spec.rootfs_mount, &old_root)?;
+    std::env::set_current_dir("/")?;
+
+    // Mount fresh /proc and /sys inside the new PID namespace.
+    std::fs::create_dir_all("/proc")?;
+    mount(
+        Some("proc"),
+        "/proc",
+        Some("proc"),
+        MsFlags::empty(),
+        None::<&str>,
+    )?;
+
+    // HOST SAFETY GUARD: Never allow any container init script (e.g. houdini.rc / ndk.rc)
+    // to write to the host kernel's global `/proc/sys/fs/binfmt_misc`. Android APKs/games use
+    // ART's in-process `ro.dalvik.vm.native.bridge` (dlopen) and do not need host binfmt_misc.
+    let _ = mount(
+        Some("tmpfs"),
+        "/proc/sys/fs/binfmt_misc",
+        Some("tmpfs"),
+        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV,
+        Some("mode=0555,size=64k"),
+    );
+    // Also neutralize any stray `houdini.rc` inside the container rootfs so Android `init`
+    // cannot mount a fresh `binfmt_misc` instance on top of our read-only guard.
+    for rc in [
+        "/system/etc/init/houdini.rc",
+        "/system/etc/init/ndk_translation.rc",
+    ] {
+        let rc_path = Path::new(rc);
+        if rc_path.exists() {
+            let _ = mount(
+                Some("/dev/null"),
+                rc_path,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_RDONLY,
+                None::<&str>,
+            );
+        }
+    }
+
+    std::fs::create_dir_all("/sys")?;
+    mount(
+        Some("sysfs"),
+        "/sys",
+        Some("sysfs"),
+        MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV,
+        None::<&str>,
+    )?;
+    let _ = mount(
+        Some("cgroup2"),
+        "/sys/fs/cgroup",
+        Some("cgroup2"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV,
+        None::<&str>,
+    );
+
+    // Detach old host root completely.
+    umount2("/.old_root", MntFlags::MNT_DETACH)?;
+    let _ = std::fs::remove_dir("/.old_root");
+
+    // Exec Android /init (PID 1).
+    let init_path = CString::new("/init")?;
+    let argv = [init_path.clone()];
+    let envp = [
+        CString::new("PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin")?,
+        CString::new("ANDROID_ROOT=/system")?,
+        CString::new("ANDROID_DATA=/data")?,
+        CString::new("XDG_RUNTIME_DIR=/run/xdg")?,
+        CString::new("WAYLAND_DISPLAY=wayland-0")?,
+    ];
+
+    nix::unistd::execve(&init_path, &argv, &envp)?;
+    Ok(())
+}
+
+fn bind_file(src: &Path, dst: &Path) -> Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if !dst.exists() {
+        let _ = std::fs::File::create(dst)?;
+    }
+    // Verify valid path bytes before mount.
+    let _ = src.as_os_str().as_bytes();
+    mount(Some(src), dst, None::<&str>, MsFlags::MS_BIND, None::<&str>)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrodroid_core::DevicePreset;
+    use std::collections::HashSet;
+
+    // -----------------------------------------------------------------------------------------
+    // Simulated host
+    // -----------------------------------------------------------------------------------------
+
+    #[derive(Clone)]
+    struct FakeProc {
+        instance: String,
+        start_ticks: u64,
+        alive: bool,
+        ignores_term: bool,
+        ignores_kill: bool,
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        fail: HashSet<&'static str>,
+        mounts: HashSet<PathBuf>,
+        cgroups: HashSet<String>,
+        frozen: HashSet<String>,
+        networks: HashSet<u16>,
+        procs: HashMap<u32, FakeProc>,
+        next_pid: u32,
+        signals: Vec<(u32, Signal)>,
+        spawns: usize,
+        spawning: HashMap<String, usize>,
+        overlapping_spawn: bool,
+        exit_on_start: bool,
+        ignore_term: bool,
+        ignore_kill: bool,
+        pss_kb: HashMap<String, u64>,
+        pss_scans: usize,
+    }
+
+    #[derive(Default)]
+    struct FakeHost {
+        state: Mutex<FakeState>,
+        spawn_delay: Duration,
+        sample_delay: Duration,
+    }
+
+    impl FakeHost {
+        fn st(&self) -> MutexGuard<'_, FakeState> {
+            lock(&self.state)
+        }
+
+        fn check(&self, step: &'static str) -> Result<()> {
+            if self.st().fail.contains(step) {
+                bail!("simulated {step} failure");
+            }
+            Ok(())
+        }
+
+        fn fail(&self, step: &'static str) {
+            self.st().fail.insert(step);
+        }
+
+        fn heal(&self) {
+            self.st().fail.clear();
+        }
+
+        fn kill_instance(&self, instance: &str) {
+            for proc_ in self.st().procs.values_mut() {
+                if proc_.instance == instance {
+                    proc_.alive = false;
+                }
+            }
+        }
+
+        fn alive_count(&self) -> usize {
+            self.st().procs.values().filter(|p| p.alive).count()
+        }
+
+        /// Asserts the simulated host is back at its baseline.
+        fn assert_baseline(&self) {
+            let st = self.st();
+            assert!(st.mounts.is_empty(), "mounts left: {:?}", st.mounts);
+            assert!(st.cgroups.is_empty(), "cgroups left: {:?}", st.cgroups);
+            assert!(st.networks.is_empty(), "veths left: {:?}", st.networks);
+            assert!(st.frozen.is_empty(), "frozen left: {:?}", st.frozen);
+            assert!(st.procs.values().all(|p| !p.alive), "processes left");
+        }
+    }
+
+    impl ContainerHost for FakeHost {
+        fn check_privileges(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn ensure_not_orphaned(&self, _instance_id: &str) -> Result<()> {
+            self.check("orphan")
+        }
+
+        fn resolve_image(&self, _image_name: &str) -> Result<(PathBuf, PathBuf)> {
+            self.check("image")?;
+            Ok(("/img/system.img".into(), "/img/vendor.img".into()))
+        }
+
+        fn mount_layered_data(&self, _b: &Path, _u: &Path, _w: &Path, merged: &Path) -> Result<()> {
+            self.check("data")?;
+            self.st().mounts.insert(merged.to_path_buf());
+            Ok(())
+        }
+
+        fn unmount_layered_data(&self, merged: &Path) -> Result<()> {
+            self.check("unmount_data")?;
+            self.st().mounts.remove(merged);
+            Ok(())
+        }
+
+        fn mount_rootfs(&self, request: &RootfsRequest) -> Result<()> {
+            self.check("rootfs")?;
+            assert!(
+                self.st().mounts.insert(request.merged.clone()),
+                "double rootfs mount"
+            );
+            Ok(())
+        }
+
+        fn unmount_rootfs(&self, merged: &Path) -> Result<()> {
+            self.check("unmount_rootfs")?;
+            self.st().mounts.remove(merged);
+            Ok(())
+        }
+
+        fn setup_binderfs(&self, mount_point: &Path) -> Result<()> {
+            self.check("binderfs")?;
+            self.st().mounts.insert(mount_point.to_path_buf());
+            Ok(())
+        }
+
+        fn teardown_binderfs(&self, mount_point: &Path) -> Result<()> {
+            self.check("unmount_binderfs")?;
+            self.st().mounts.remove(mount_point);
+            Ok(())
+        }
+
+        fn create_cgroup(&self, instance_id: &str, _limits: &ResourceLimits) -> Result<()> {
+            // Directory exists before limits fail, like a partial real creation.
+            self.st().cgroups.insert(instance_id.to_string());
+            self.check("cgroup")
+        }
+
+        fn remove_cgroup(&self, instance_id: &str) -> Result<()> {
+            self.check("remove_cgroup")?;
+            let mut st = self.st();
+            if st
+                .procs
+                .values()
+                .any(|p| p.alive && p.instance == instance_id)
+            {
+                bail!("cgroup busy");
+            }
+            st.cgroups.remove(instance_id);
+            st.frozen.remove(instance_id);
+            Ok(())
+        }
+
+        fn kill_cgroup(&self, instance_id: &str) -> Result<()> {
+            for proc_ in self.st().procs.values_mut() {
+                if proc_.instance == instance_id && !proc_.ignores_kill {
+                    proc_.alive = false;
+                }
+            }
+            Ok(())
+        }
+
+        fn set_frozen(&self, instance_id: &str, frozen: bool) -> Result<()> {
+            self.check("freeze")?;
+            let mut st = self.st();
+            if frozen {
+                st.frozen.insert(instance_id.to_string());
+            } else {
+                st.frozen.remove(instance_id);
+            }
+            Ok(())
+        }
+
+        fn is_frozen(&self, instance_id: &str) -> bool {
+            self.st().frozen.contains(instance_id)
+        }
+
+        fn spawn_init(
+            &self,
+            spec: &ContainerSpawnSpec,
+            _timeout: Duration,
+        ) -> Result<ProcIdentity> {
+            self.check("spawn")?;
+            {
+                let mut st = self.st();
+                assert!(
+                    st.cgroups.contains(&spec.instance_id),
+                    "spawn before cgroup"
+                );
+                let active = st.spawning.entry(spec.instance_id.clone()).or_default();
+                *active += 1;
+                if *active > 1 {
+                    st.overlapping_spawn = true;
+                }
+            }
+            std::thread::sleep(self.spawn_delay);
+            let mut st = self.st();
+            *st.spawning.get_mut(&spec.instance_id).unwrap() -= 1;
+            st.spawns += 1;
+            st.next_pid += 1;
+            let pid = 1000 + st.next_pid;
+            let fake = FakeProc {
+                instance: spec.instance_id.clone(),
+                start_ticks: u64::from(pid) * 7,
+                alive: !st.exit_on_start,
+                ignores_term: st.ignore_term,
+                ignores_kill: st.ignore_kill,
+            };
+            let identity = ProcIdentity {
+                pid,
+                start_ticks: fake.start_ticks,
+            };
+            st.procs.insert(pid, fake);
+            Ok(identity)
+        }
+
+        fn pid_namespace(&self, process: &ProcIdentity) -> Option<PathBuf> {
+            Some(PathBuf::from(format!("pid:[{}]", process.pid)))
+        }
+
+        fn attach_network(&self, config: &InstanceConfig, _pid: u32) -> Result<()> {
+            self.check("network")?;
+            assert!(
+                self.st().networks.insert(config.network.slot),
+                "veth slot reused"
+            );
+            Ok(())
+        }
+
+        fn detach_network(&self, slot: u16) -> Result<()> {
+            self.check("detach_network")?;
+            self.st().networks.remove(&slot);
+            Ok(())
+        }
+
+        fn is_alive(&self, process: &ProcIdentity) -> bool {
+            self.st()
+                .procs
+                .get(&process.pid)
+                .is_some_and(|p| p.alive && p.start_ticks == process.start_ticks)
+        }
+
+        fn signal(&self, process: &ProcIdentity, signal: Signal) -> Result<()> {
+            let mut st = self.st();
+            st.signals.push((process.pid, signal));
+            if let Some(proc_) = st.procs.get_mut(&process.pid) {
+                match signal {
+                    Signal::SIGTERM if !proc_.ignores_term => proc_.alive = false,
+                    Signal::SIGKILL if !proc_.ignores_kill => proc_.alive = false,
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        fn namespace_busy(&self, namespace: &Path) -> bool {
+            let st = self.st();
+            st.procs
+                .iter()
+                .any(|(pid, p)| p.alive && namespace == Path::new(&format!("pid:[{pid}]")))
+        }
+
+        fn sample_pss(&self, namespaces: &[PathBuf]) -> HashMap<PathBuf, NamespacePss> {
+            std::thread::sleep(self.sample_delay);
+            let mut st = self.st();
+            st.pss_scans += 1;
+            let mut out = HashMap::new();
+            for (pid, proc_) in &st.procs {
+                let ns = PathBuf::from(format!("pid:[{pid}]"));
+                if proc_.alive && namespaces.contains(&ns) {
+                    let kb = st.pss_kb.get(&proc_.instance).copied().unwrap_or(0);
+                    out.insert(
+                        ns,
+                        NamespacePss {
+                            pss_kb: kb,
+                            sampled: 1,
+                            vanished: 0,
+                        },
+                    );
+                }
+            }
+            out
+        }
+
+        fn memory_current_bytes(&self, _instance_id: &str) -> u64 {
+            777
+        }
+
+        fn cpu_usage_usec(&self, _instance_id: &str) -> u64 {
+            5
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Fixtures
+    // -----------------------------------------------------------------------------------------
+
+    struct Fixture {
+        backend: Arc<LinuxContainerBackend>,
+        host: Arc<FakeHost>,
+        root: PathBuf,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn fast_timing() -> Timing {
+        Timing {
+            stop_grace: Duration::from_millis(100),
+            kill_confirm: Duration::from_millis(150),
+            freeze_confirm: Duration::from_millis(100),
+            poll: Duration::from_millis(5),
+            exit_monitor: Duration::from_millis(10),
+            spawn_timeout: Duration::from_secs(1),
+        }
+    }
+
+    fn fixture_with(tag: &str, host: FakeHost) -> Fixture {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "ferrodroid-lifecycle-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = FerroPaths::from_root(root.join("data"), root.join("run"));
+        let host = Arc::new(host);
+        let backend = LinuxContainerBackend::with_host(
+            paths,
+            Arc::clone(&host) as Arc<dyn ContainerHost>,
+            fast_timing(),
+        );
+        Fixture {
+            backend: Arc::new(backend),
+            host,
+            root,
+        }
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        fixture_with(tag, FakeHost::default())
+    }
+
+    fn config(id: &str, slot: u16) -> InstanceConfig {
+        let mut cfg = InstanceConfig::new(id, "test-image", slot, DevicePreset::default());
+        cfg.id = id.to_string();
+        cfg.enable_arm_translation = false;
+        cfg
+    }
+
+    async fn wait_for(mut cond: impl FnMut() -> bool) -> bool {
+        for _ in 0..400 {
+            if cond() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        cond()
+    }
+
+    fn err_text(err: anyhow::Error) -> String {
+        format!("{err:#}")
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Lifecycle
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn audio_clock_does_not_depend_on_wayland() {
+        let mut cfg = config("silent", 1);
+        for display in [None, Some("/tmp/wayland-0")] {
+            let silent = props::build_android_props(&cfg, display, false, false);
+            assert_eq!(silent["ro.hardware.audio"], "default");
+            assert_eq!(silent["ro.hardware.audio.primary"], "default");
+        }
+        let host = props::build_android_props(&cfg, Some("/tmp/wayland-0"), true, false);
+        assert_eq!(host["ro.hardware.audio.primary"], "waydroid");
+        cfg.extra_props
+            .insert("ro.hardware.audio".into(), "custom".into());
+        assert_eq!(
+            props::build_android_props(&cfg, None, false, false)["ro.hardware.audio.primary"],
+            "custom"
+        );
+        cfg.extra_props
+            .insert("ro.hardware.audio.primary".into(), "specific".into());
+        assert_eq!(
+            props::build_android_props(&cfg, None, false, false)["ro.hardware.audio.primary"],
+            "specific"
+        );
+    }
+
+    #[test]
+    fn desktop_mounts_keep_verified_sockets_when_names_change() {
+        use std::os::unix::net::UnixListener;
+        let dir = crate::socket::tests::TestDir::new("desktop");
+        let path = dir.0.join("wayland-0");
+        let _display = UnixListener::bind(&path).unwrap();
+        let original = std::fs::metadata(&path).unwrap().ino();
+        let uid = nix::unistd::geteuid().as_raw();
+        let pulse_dir = dir.0.join("pulse");
+        std::fs::create_dir(&pulse_dir).unwrap();
+        std::fs::write(pulse_dir.join("native"), b"not a socket").unwrap();
+        let desktop = DesktopSockets::open(path.to_str().unwrap(), uid).unwrap();
+        assert!(desktop.pulse.is_none());
+        DesktopSockets::reopen_for_mount(&path, &desktop.wayland).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let _other = UnixListener::bind(&path).unwrap();
+        assert!(DesktopSockets::reopen_for_mount(&path, &desktop.wayland).is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        let pinned = std::fs::metadata(DesktopSockets::fd_path(&desktop.wayland)).unwrap();
+        assert_eq!(pinned.ino(), original);
+        assert!(pinned.file_type().is_socket());
+        assert!(DesktopSockets::socket_file(&path, Some(uid)).is_err());
+    }
+
+    #[tokio::test]
+    async fn start_then_stop_returns_host_to_baseline() {
+        let fx = fixture("basic");
+        let mut cfg = config("alpha", 3);
+        cfg.data_template = Some("tpl".into());
+        let dir = crate::socket::tests::TestDir::new("display");
+        let path = dir.0.join("wl-0");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let status = fx.backend.start(&cfg, path.to_str()).await.unwrap();
+        assert_eq!(status.state, InstanceState::Running);
+        assert_eq!(status.ip_address, "10.177.0.5");
+        assert!(status.metrics.pid.is_some());
+        {
+            let st = fx.host.st();
+            assert_eq!(st.mounts.len(), 3, "data, rootfs and binderfs mounted");
+            assert!(st.cgroups.contains("alpha"));
+            assert!(st.networks.contains(&3));
+        }
+        assert!(fx.root.join("run/instances/alpha/waydroid.prop").exists());
+
+        fx.backend.stop("alpha", false).await.unwrap();
+        fx.host.assert_baseline();
+        assert!(!fx.root.join("run/instances/alpha/waydroid.prop").exists());
+        assert!(fx.backend.list_statuses().await.unwrap().is_empty());
+        assert!(fx.backend.status("alpha").await.is_err());
+        assert!(fx.backend.stop("alpha", false).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_starts_of_same_id_spawn_once() {
+        let fx = fixture_with(
+            "same-id",
+            FakeHost {
+                spawn_delay: Duration::from_millis(60),
+                ..FakeHost::default()
+            },
+        );
+        let cfg = config("dup", 4);
+        let tasks: Vec<_> = (0..4)
+            .map(|_| {
+                let backend = Arc::clone(&fx.backend);
+                let cfg = cfg.clone();
+                tokio::spawn(async move { backend.start(&cfg, None).await })
+            })
+            .collect();
+        let mut ok = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => ok += 1,
+                Err(err) => assert!(
+                    err_text(err).contains("already running"),
+                    "unexpected error"
+                ),
+            }
+        }
+        assert_eq!(ok, 1);
+        {
+            let st = fx.host.st();
+            assert_eq!(st.spawns, 1);
+            assert!(!st.overlapping_spawn);
+        }
+        fx.backend.stop("dup", true).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn network_slots_are_reserved_exclusively() {
+        let fx = fixture_with(
+            "slots",
+            FakeHost {
+                spawn_delay: Duration::from_millis(40),
+                ..FakeHost::default()
+            },
+        );
+        let tasks: Vec<_> = ["s1", "s2", "s3"]
+            .into_iter()
+            .map(|id| {
+                let backend = Arc::clone(&fx.backend);
+                tokio::spawn(async move { backend.start(&config(id, 7), None).await })
+            })
+            .collect();
+        let mut ok = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => ok += 1,
+                Err(err) => assert!(err_text(err).contains("network slot 7")),
+            }
+        }
+        assert_eq!(ok, 1);
+
+        let owner = fx.backend.list_statuses().await.unwrap().remove(0).id;
+        let blocked = fx
+            .backend
+            .start(&config("late", 7), None)
+            .await
+            .unwrap_err();
+        assert!(err_text(blocked).contains(&format!("reserved by instance `{owner}`")));
+
+        fx.backend.stop(&owner, false).await.unwrap();
+        fx.backend.start(&config("late", 7), None).await.unwrap();
+        fx.backend.stop("late", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn failed_boot_rolls_back_every_stage() {
+        for step in [
+            "orphan", "image", "data", "rootfs", "binderfs", "cgroup", "spawn",
+        ] {
+            let fx = fixture("rollback");
+            fx.host.fail(step);
+            let mut cfg = config("boot", 9);
+            cfg.data_template = Some("tpl".into());
+            let err = fx.backend.start(&cfg, None).await.unwrap_err();
+            assert!(
+                err_text(err).contains("all acquired resources were released"),
+                "step {step}"
+            );
+            fx.host.assert_baseline();
+            assert!(
+                fx.backend.list_statuses().await.unwrap().is_empty(),
+                "step {step}"
+            );
+
+            fx.host.heal();
+            fx.backend.start(&cfg, None).await.unwrap();
+            fx.backend.stop("boot", true).await.unwrap();
+            fx.host.assert_baseline();
+        }
+    }
+
+    #[tokio::test]
+    async fn init_exiting_during_boot_rolls_back() {
+        let fx = fixture("early-exit");
+        fx.host.st().exit_on_start = true;
+        let err = fx
+            .backend
+            .start(&config("early", 2), None)
+            .await
+            .unwrap_err();
+        assert!(err_text(err).contains("exited during startup"));
+        fx.host.assert_baseline();
+        assert!(fx.backend.list_statuses().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn network_failure_keeps_instance_headless_and_cleans_up() {
+        let fx = fixture("headless");
+        fx.host.fail("network");
+        let status = fx
+            .backend
+            .start(&config("headless", 5), None)
+            .await
+            .unwrap();
+        assert_eq!(status.state, InstanceState::Running);
+        fx.host.heal();
+        fx.backend.stop("headless", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn incomplete_rollback_keeps_slot_until_stop_succeeds() {
+        let fx = fixture("sticky");
+        fx.host.fail("spawn");
+        fx.host.fail("unmount_rootfs");
+        let err = fx
+            .backend
+            .start(&config("sticky", 11), None)
+            .await
+            .unwrap_err();
+        assert!(err_text(err).contains("rollback incomplete"));
+
+        let status = fx.backend.status("sticky").await.unwrap();
+        assert_eq!(status.state, InstanceState::Failed);
+        let blocked = fx
+            .backend
+            .start(&config("other", 11), None)
+            .await
+            .unwrap_err();
+        assert!(err_text(blocked).contains("already reserved"));
+        let again = fx
+            .backend
+            .start(&config("sticky", 11), None)
+            .await
+            .unwrap_err();
+        assert!(err_text(again).contains("run stop to retry"));
+        {
+            let st = fx.host.st();
+            assert_eq!(st.mounts.len(), 1, "only the rootfs stays mounted");
+            assert!(st.cgroups.is_empty() && st.networks.is_empty());
+        }
+
+        fx.host.heal();
+        fx.backend.stop("sticky", false).await.unwrap();
+        fx.host.assert_baseline();
+        fx.backend.start(&config("other", 11), None).await.unwrap();
+        fx.backend.stop("other", false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_escalates_to_sigkill() {
+        let fx = fixture("escalate");
+        fx.host.st().ignore_term = true;
+        fx.backend
+            .start(&config("stubborn", 6), None)
+            .await
+            .unwrap();
+        fx.backend.stop("stubborn", false).await.unwrap();
+        let signals: Vec<Signal> = fx.host.st().signals.iter().map(|(_, s)| *s).collect();
+        assert_eq!(signals, vec![Signal::SIGTERM, Signal::SIGKILL]);
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn forced_stop_skips_sigterm_and_thaws_frozen_instance() {
+        let fx = fixture("force");
+        fx.backend.start(&config("cold", 8), None).await.unwrap();
+        fx.backend.freeze("cold").await.unwrap();
+        fx.backend.stop("cold", true).await.unwrap();
+        let signals: Vec<Signal> = fx.host.st().signals.iter().map(|(_, s)| *s).collect();
+        assert_eq!(signals, vec![Signal::SIGKILL]);
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_stop_keeps_ownership_until_retry() {
+        let fx = fixture("unkillable");
+        {
+            let mut st = fx.host.st();
+            st.ignore_term = true;
+            st.ignore_kill = true;
+        }
+        fx.backend.start(&config("zombie", 12), None).await.unwrap();
+        let err = fx.backend.stop("zombie", false).await.unwrap_err();
+        assert!(err_text(err).contains("still alive"));
+
+        let status = fx.backend.status("zombie").await.unwrap();
+        assert_eq!(status.state, InstanceState::Failed);
+        {
+            let st = fx.host.st();
+            assert_eq!(
+                st.mounts.len(),
+                2,
+                "mounts kept while the process may still use them"
+            );
+            assert!(st.cgroups.contains("zombie"));
+            assert!(st.networks.contains(&12));
+        }
+        let blocked = fx
+            .backend
+            .start(&config("next", 12), None)
+            .await
+            .unwrap_err();
+        assert!(err_text(blocked).contains("already reserved"));
+
+        fx.host.kill_instance("zombie");
+        fx.backend.stop("zombie", true).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn unexpected_exit_is_detected_and_reclaimed() {
+        let fx = fixture("crash");
+        fx.backend.start(&config("crashy", 13), None).await.unwrap();
+        fx.host.kill_instance("crashy");
+        let backend = Arc::clone(&fx.backend);
+        assert!(
+            wait_for(|| lock(&backend.inner.registry).is_empty()).await,
+            "exit monitor did not reclaim the instance"
+        );
+        fx.host.assert_baseline();
+        // The slot is free again.
+        fx.backend.start(&config("crashy", 13), None).await.unwrap();
+        fx.backend.stop("crashy", false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_exit_cleanup_stays_visible_and_recoverable() {
+        let fx = fixture("crash-sticky");
+        fx.backend.start(&config("crashy", 14), None).await.unwrap();
+        fx.host.fail("remove_cgroup");
+        fx.host.kill_instance("crashy");
+        let backend = Arc::clone(&fx.backend);
+        assert!(
+            wait_for(|| {
+                lock(&backend.inner.registry)
+                    .get("crashy")
+                    .is_some_and(|e| e.phase == Phase::Failed)
+            })
+            .await
+        );
+        assert_eq!(
+            fx.backend.status("crashy").await.unwrap().state,
+            InstanceState::Failed
+        );
+        fx.host.heal();
+        fx.backend.stop("crashy", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn racing_start_and_stop_stay_consistent() {
+        let fx = fixture_with(
+            "race",
+            FakeHost {
+                spawn_delay: Duration::from_millis(20),
+                ..FakeHost::default()
+            },
+        );
+        for round in 0..10 {
+            let cfg = config("racer", 15);
+            let a = {
+                let backend = Arc::clone(&fx.backend);
+                tokio::spawn(async move { backend.start(&cfg, None).await.map(|_| ()) })
+            };
+            let b = {
+                let backend = Arc::clone(&fx.backend);
+                tokio::spawn(async move { backend.stop("racer", round % 2 == 0).await })
+            };
+            let _ = a.await.unwrap();
+            let _ = b.await.unwrap();
+
+            let registered = lock(&fx.backend.inner.registry).contains_key("racer");
+            assert_eq!(registered, fx.host.alive_count() == 1, "round {round}");
+            if registered {
+                fx.backend.stop("racer", true).await.unwrap();
+            }
+            fx.host.assert_baseline();
+            assert!(!fx.host.st().overlapping_spawn);
+        }
+        assert!(lock(&fx.backend.inner.op_locks).is_empty(), "op locks leak");
+    }
+
+    #[tokio::test]
+    async fn freeze_and_thaw_are_confirmed() {
+        let fx = fixture("freeze");
+        fx.backend.start(&config("ice", 16), None).await.unwrap();
+        fx.backend.freeze("ice").await.unwrap();
+        assert_eq!(
+            fx.backend.status("ice").await.unwrap().state,
+            InstanceState::Frozen
+        );
+        fx.backend.thaw("ice").await.unwrap();
+        assert_eq!(
+            fx.backend.status("ice").await.unwrap().state,
+            InstanceState::Running
+        );
+        assert!(fx.backend.freeze("missing").await.is_err());
+
+        fx.host.fail("freeze");
+        assert!(fx.backend.freeze("ice").await.is_err());
+        fx.host.heal();
+
+        fx.host.kill_instance("ice");
+        let err = fx.backend.freeze("ice").await.unwrap_err();
+        assert!(err_text(err).contains("not running"));
+        let backend = Arc::clone(&fx.backend);
+        assert!(wait_for(|| lock(&backend.inner.registry).is_empty()).await);
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn list_samples_pss_once_with_fallback() {
+        let fx = fixture("pss");
+        for (id, slot) in [("a", 20), ("b", 21), ("c", 22)] {
+            fx.backend.start(&config(id, slot), None).await.unwrap();
+        }
+        {
+            let mut st = fx.host.st();
+            st.pss_kb.insert("a".into(), 100);
+            st.pss_kb.insert("b".into(), 200);
+            // "c" reports no PSS (all processes vanished mid-scan) -> memory.current fallback.
+            st.pss_scans = 0;
+        }
+        let list = fx.backend.list_statuses().await.unwrap();
+        assert_eq!(
+            fx.host.st().pss_scans,
+            1,
+            "exactly one scan per list request"
+        );
+        let memory: Vec<(String, u64)> = list
+            .iter()
+            .map(|s| (s.id.clone(), s.metrics.memory_current_bytes))
+            .collect();
+        assert_eq!(
+            memory,
+            vec![
+                ("a".into(), 100 * 1024),
+                ("b".into(), 200 * 1024),
+                ("c".into(), 777)
+            ]
+        );
+        assert!(list.iter().all(|s| s.metrics.cpu_usage_usec == 5));
+
+        fx.host.kill_instance("b");
+        let list = fx.backend.list_statuses().await.unwrap();
+        if let Some(b) = list.iter().find(|s| s.id == "b") {
+            assert_eq!(b.metrics.memory_current_bytes, 0);
+            assert_eq!(b.metrics.pid, None);
+            assert_ne!(b.state, InstanceState::Running);
+        }
+        for id in ["a", "c"] {
+            fx.backend.stop(id, false).await.unwrap();
+        }
+        let backend = Arc::clone(&fx.backend);
+        assert!(wait_for(|| lock(&backend.inner.registry).is_empty()).await);
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_accounting_does_not_block_lifecycle_operations() {
+        let fx = fixture_with(
+            "slow-pss",
+            FakeHost {
+                sample_delay: Duration::from_millis(400),
+                ..FakeHost::default()
+            },
+        );
+        fx.backend.start(&config("busy", 30), None).await.unwrap();
+        fx.backend.start(&config("idle", 31), None).await.unwrap();
+
+        let lister = {
+            let backend = Arc::clone(&fx.backend);
+            tokio::spawn(async move { backend.list_statuses().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let began = Instant::now();
+        fx.backend.freeze("idle").await.unwrap();
+        fx.backend.stop("idle", true).await.unwrap();
+        assert!(
+            began.elapsed() < Duration::from_millis(300),
+            "lifecycle operations waited for PSS sampling"
+        );
+        assert_eq!(lister.await.unwrap().unwrap().len(), 2);
+        fx.backend.stop("busy", true).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_ids_before_touching_the_host() {
+        let fx = fixture("invalid");
+        for id in ["", "..", "a/b", "x\0y", "über", "-dash"] {
+            let mut cfg = config("valid", 40);
+            cfg.id = id.to_string();
+            assert!(fx.backend.start(&cfg, None).await.is_err(), "{id:?}");
+        }
+        for slot in [0, 250, u16::MAX] {
+            assert!(
+                fx.backend
+                    .start(&config("valid", slot), None)
+                    .await
+                    .is_err(),
+                "{slot}"
+            );
+        }
+        assert_eq!(fx.host.st().spawns, 0);
+        fx.host.assert_baseline();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------------------------------
+
+    #[test]
+    fn parses_proc_stat_with_hostile_comm() {
+        let stat = "4242 (we ird) (x) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        assert_eq!(parse_proc_stat(stat), Some(('S', 987654)));
+        assert_eq!(parse_proc_stat("garbage"), None);
+        assert_eq!(parse_proc_stat("1 (a) R 1 2"), None);
+    }
+
+    #[test]
+    fn slot_keys_follow_ip_assignment() {
+        // Slots that would share an IP share one reservation key.
+        assert_eq!(slot_key(7), slot_key(257));
+        assert_ne!(slot_key(7), slot_key(8));
+        assert!(validate_slot(1).is_ok());
+        assert!(validate_slot(249).is_ok());
+        assert!(validate_slot(0).is_err());
+        assert!(validate_slot(250).is_err());
+    }
+
+    #[test]
+    fn validates_instance_ids() {
+        for ok in ["inst-1a2b3c4d", "game_1", "Game2"] {
+            assert!(validate_instance_id(ok).is_ok(), "{ok}");
+        }
+        let long = "a".repeat(validation::MAX_INSTANCE_ID_LEN + 1);
+        for bad in ["", ".", "..", "a/b", "a b", "-x", long.as_str()] {
+            assert!(validate_instance_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn selects_translation_overlay_by_preference() {
+        let root = std::env::temp_dir().join(format!("ferrodroid-overlays-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = FerroPaths::from_root(root.join("data"), root.join("run"));
+        let mut cfg = config("arm", 1);
+        cfg.enable_arm_translation = true;
+        assert_eq!(
+            props::build_android_props(&cfg, None, false, true)["ro.dalvik.vm.native.bridge"],
+            "libhoudini.so"
+        );
+        assert_eq!(
+            props::build_android_props(&cfg, None, false, false)["ro.dalvik.vm.native.bridge"],
+            "libndk_translation.so"
+        );
+        assert!(select_translation_overlays(&paths, &cfg).is_empty());
+
+        std::fs::create_dir_all(paths.overlays_dir().join("libndk_translation")).unwrap();
+        assert_eq!(
+            select_translation_overlays(&paths, &cfg),
+            vec![paths.overlays_dir().join("libndk_translation")]
+        );
+        std::fs::create_dir_all(paths.overlays_dir().join("libhoudini")).unwrap();
+        assert_eq!(
+            select_translation_overlays(&paths, &cfg),
+            vec![paths.overlays_dir().join("libhoudini")]
+        );
+        cfg.extra_props.insert(
+            "ro.dalvik.vm.native.bridge".into(),
+            "libndk_translation.so".into(),
+        );
+        assert_eq!(
+            select_translation_overlays(&paths, &cfg),
+            vec![paths.overlays_dir().join("libndk_translation")]
+        );
+        cfg.enable_arm_translation = false;
+        assert!(select_translation_overlays(&paths, &cfg).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn identity_tracks_a_real_process_and_signals_only_it() {
+        let proc_root = Path::new("/proc");
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let identity = ProcIdentity::capture(proc_root, child.id()).expect("identity");
+        assert!(identity.is_alive(proc_root));
+
+        // A recycled PID (different start time) must never be signalled.
+        let stale = ProcIdentity {
+            pid: identity.pid,
+            start_ticks: identity.start_ticks + 1,
+        };
+        assert!(!stale.is_alive(proc_root));
+        signal_process(proc_root, &stale, Signal::SIGKILL).unwrap();
+        assert!(identity.is_alive(proc_root));
+
+        signal_process(proc_root, &identity, Signal::SIGKILL).unwrap();
+        // Zombie until reaped: no longer counts as alive.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while identity.is_alive(proc_root) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!identity.is_alive(proc_root));
+        child.wait().unwrap();
+        signal_process(proc_root, &identity, Signal::SIGKILL).unwrap();
+    }
+
+    #[test]
+    fn pipe_reads_are_bounded_and_detect_eof() {
+        let (read_end, write_end) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        nix::unistd::write(&write_end, b"\x01\x02\x03\x04error text").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut pid = [0u8; 4];
+        assert_eq!(read_full(&read_end, &mut pid, deadline).unwrap(), 4);
+        assert_eq!(pid, [1, 2, 3, 4]);
+        drop(write_end);
+        let mut rest = Vec::new();
+        read_to_end_limited(&read_end, &mut rest, deadline).unwrap();
+        assert_eq!(rest, b"error text");
+
+        let (read_end, _write_end) = nix::unistd::pipe2(OFlag::O_CLOEXEC).unwrap();
+        let short = Instant::now() + Duration::from_millis(30);
+        let err = read_to_end_limited(&read_end, &mut Vec::new(), short).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn cgroup_self_attach_writes_zero() {
+        let file = std::env::temp_dir().join(format!("ferrodroid-procs-{}", std::process::id()));
+        std::fs::write(&file, b"").unwrap();
+        let path = CString::new(file.as_os_str().as_bytes()).unwrap();
+        assert!(attach_self_to_cgroup(&path));
+        assert_eq!(std::fs::read(&file).unwrap(), b"0");
+        std::fs::remove_file(&file).unwrap();
+        assert!(!attach_self_to_cgroup(&path));
+    }
+}

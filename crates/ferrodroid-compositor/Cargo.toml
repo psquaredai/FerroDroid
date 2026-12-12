@@ -1,0 +1,18 @@
+[package]
+name = "ferrodroid-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ferrodroid-core.workspace = true
+ferrodroid-input.workspace = true
+smithay = { version = "0.7", default-features = false, features = [
+    "backend_egl",
+    "backend_winit",
+    "desktop",
+    "renderer_gl",
+    "wayland_frontend",
+] }
+tracing.workspace = true

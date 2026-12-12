@@ -1,0 +1,16 @@
+# Managed by FerroDroid (contrib/systemd.sh)
+[Unit]
+Description=FerroDroid private engine socket
+# Never replace a running on-demand daemon's socket.
+ConditionPathExists=!/run/ferrodroid/daemon.sock
+
+[Socket]
+ListenStream=/run/ferrodroid/daemon.sock
+SocketUser=@UID@
+SocketMode=0600
+DirectoryMode=0755
+Accept=no
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

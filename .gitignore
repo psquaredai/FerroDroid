@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local runtime & downloaded images / APKs (never commit proprietary binaries)
+*.img
+*.zip
+*.tar.gz
+*.apk
+*.log
+.env
+.env.*
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

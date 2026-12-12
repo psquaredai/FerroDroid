@@ -1,0 +1,1051 @@
+use anyhow::{Context, Result, anyhow};
+use ferrodroid_core::{
+    DevicePreset, FerroPaths, InstanceConfig, LayoutMode,
+    backend::{InstanceState, InstanceStatus},
+    doctor::DiagnosticReport,
+    protocol::{DaemonRequest, DaemonResponse},
+};
+use ferrodroid_core::{
+    guard::{self, RpcFailure},
+    wayland,
+};
+use ferrodroid_images::{
+    ImageChannel, ImageManifest, ImageStore, InstanceStore, TemplateManifest, TemplateStore,
+    download_lineage_image, install_libhoudini_overlay, install_libndk_overlay,
+};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+
+/// Booting can take a while; a missing answer within this window is reported as unconfirmed.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// Stop, freeze and thaw are quicker but may wait for Android to shut down.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
+const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub struct CompositorSettings {
+    pub socket_name: String,
+    pub mode: LayoutMode,
+    pub focused_fps: u32,
+    pub eco_fps: u32,
+}
+
+impl Default for CompositorSettings {
+    fn default() -> Self {
+        Self {
+            socket_name: wayland::DEFAULT_COMPOSITOR_SOCKET.into(),
+            mode: LayoutMode::MultiGrid,
+            focused_fps: 60,
+            eco_fps: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateBatchParams {
+    pub base_name: String,
+    pub count: u32,
+    pub image_name: String,
+    pub template: Option<String>,
+    pub preset: DevicePreset,
+    pub width: u32,
+    pub height: u32,
+    pub dpi: u32,
+    pub ram_max_mb: u64,
+    pub cpu_quota_percent: u32,
+    pub eco_fps: u32,
+    pub arm_bridge: String, // "libhoudini.so" | "libndk_translation.so"
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code, clippy::large_enum_variant)]
+pub enum UiAction {
+    Refresh,
+    StartDaemon,
+    OpenCompositor(CompositorSettings),
+    StartInstances {
+        ids: Vec<String>,
+        compositor: CompositorSettings,
+    },
+    StopInstance {
+        id: String,
+        force: bool,
+    },
+    StopAllRunning,
+    FreezeInstance(String),
+    ThawInstance(String),
+    CreateBatch(CreateBatchParams),
+    SaveInstanceConfig(InstanceConfig),
+    DeleteInstance(String),
+    CaptureTemplate {
+        name: String,
+        source_instance: String,
+        description: String,
+        overwrite: bool,
+    },
+    DeleteTemplate(String),
+    DownloadBaseImage(ImageChannel),
+    InstallArm64(String),
+    RunDoctor,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UiSnapshot {
+    pub daemon_online: bool,
+    pub status_available: bool,
+    pub daemon_pid: Option<u32>,
+    pub daemon_version: Option<String>,
+    pub compositor_online: bool,
+    pub has_arm64_overlay: bool,
+    pub instances: Vec<InstanceConfig>,
+    pub live_status: HashMap<String, InstanceStatus>,
+    pub templates: Vec<TemplateManifest>,
+    pub images: Vec<ImageManifest>,
+    pub doctor: Option<DiagnosticReport>,
+    pub busy_message: Option<String>,
+    pub status_banner: Option<(bool, String)>, // (is_error, message)
+    pub last_refresh: Option<Instant>,
+}
+
+impl UiSnapshot {
+    pub fn can_start(&self, id: &str) -> bool {
+        self.daemon_online
+            && self.status_available
+            && self
+                .live_status
+                .get(id)
+                .is_none_or(|s| s.state == InstanceState::Stopped)
+    }
+
+    pub fn has_active_instances(&self) -> bool {
+        self.live_status.values().any(|s| guard::is_active(s.state))
+    }
+
+    pub fn total_memory_mb(&self) -> u64 {
+        self.live_status
+            .values()
+            .map(|s| s.metrics.memory_current_bytes / (1024 * 1024))
+            .sum()
+    }
+}
+
+pub struct BackendBridge {
+    pub tx: mpsc::Sender<UiAction>,
+    pub state: Arc<Mutex<UiSnapshot>>,
+    pub paths: FerroPaths,
+}
+
+impl BackendBridge {
+    pub fn spawn(ctx: egui::Context) -> Self {
+        let paths = FerroPaths::discover();
+        let state = Arc::new(Mutex::new(UiSnapshot::default()));
+        let (tx, rx) = mpsc::channel::<UiAction>();
+
+        let worker_state = Arc::clone(&state);
+        let worker_paths = paths.clone();
+        std::thread::spawn(move || {
+            let mut last_poll = Instant::now() - Duration::from_secs(10);
+            let mut socket_name = wayland::DEFAULT_COMPOSITOR_SOCKET.to_string();
+
+            // Run initial local doctor check & data load immediately.
+            let initial_doctor = DiagnosticReport::collect();
+            if let Ok(mut g) = worker_state.lock() {
+                g.doctor = Some(initial_doctor);
+            }
+            refresh_snapshot(&worker_paths, &socket_name, &worker_state);
+            ctx.request_repaint();
+
+            loop {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(action) => {
+                        if let UiAction::OpenCompositor(ref cs)
+                        | UiAction::StartInstances {
+                            compositor: ref cs, ..
+                        } = action
+                        {
+                            socket_name = cs.socket_name.clone();
+                        }
+                        handle_action(action, &worker_paths, &socket_name, &worker_state, &ctx);
+                        refresh_snapshot(&worker_paths, &socket_name, &worker_state);
+                        last_poll = Instant::now();
+                        ctx.request_repaint();
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if last_poll.elapsed() >= Duration::from_millis(1500) {
+                            refresh_snapshot(&worker_paths, &socket_name, &worker_state);
+                            last_poll = Instant::now();
+                            ctx.request_repaint();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+
+        Self { tx, state, paths }
+    }
+
+    pub fn send(&self, action: UiAction) {
+        let _ = self.tx.send(action);
+    }
+}
+
+fn set_busy(state: &Arc<Mutex<UiSnapshot>>, msg: Option<String>, ctx: &egui::Context) {
+    if let Ok(mut g) = state.lock() {
+        g.busy_message = msg;
+    }
+    ctx.request_repaint();
+}
+
+fn set_banner(state: &Arc<Mutex<UiSnapshot>>, is_error: bool, msg: impl Into<String>) {
+    if let Ok(mut g) = state.lock() {
+        g.status_banner = Some((is_error, msg.into()));
+    }
+}
+
+fn handle_action(
+    action: UiAction,
+    paths: &FerroPaths,
+    socket_name: &str,
+    state: &Arc<Mutex<UiSnapshot>>,
+    ctx: &egui::Context,
+) {
+    match action {
+        UiAction::Refresh => {}
+        UiAction::RunDoctor => {
+            set_busy(state, Some("Running system diagnostics...".into()), ctx);
+            let (report, source) =
+                match send_daemon_request(&paths.daemon_socket(), &DaemonRequest::Doctor) {
+                    Ok(DaemonResponse::Doctor { report }) => (report, "from ferrodroidd"),
+                    _ => (
+                        DiagnosticReport::collect(),
+                        "locally (ferrodroidd did not answer)",
+                    ),
+                };
+            if let Ok(mut g) = state.lock() {
+                g.doctor = Some(report);
+            }
+            set_banner(
+                state,
+                false,
+                format!("System diagnostics updated {source}."),
+            );
+            set_busy(state, None, ctx);
+        }
+        UiAction::StartDaemon => {
+            set_busy(
+                state,
+                Some("Waiting for PolicyKit authorization to start ferrodroidd...".into()),
+                ctx,
+            );
+            match spawn_daemon_pkexec(paths) {
+                Ok(()) => {
+                    // Wait up to 8s for socket to come online after user approves pkexec.
+                    let mut online = false;
+                    for _ in 0..32 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if send_daemon_request(&paths.daemon_socket(), &DaemonRequest::Ping).is_ok()
+                        {
+                            online = true;
+                            break;
+                        }
+                    }
+                    if online {
+                        set_banner(state, false, "ferrodroidd daemon is online.");
+                    } else {
+                        set_banner(
+                            state,
+                            true,
+                            "ferrodroidd did not come online yet (check PolicyKit prompt).",
+                        );
+                    }
+                }
+                Err(err) => set_banner(state, true, format!("Failed to start daemon: {err}")),
+            }
+            set_busy(state, None, ctx);
+        }
+        UiAction::OpenCompositor(cs) => {
+            set_busy(
+                state,
+                Some("Launching FerroDroid Wayland compositor...".into()),
+                ctx,
+            );
+            match ensure_compositor_running(&cs) {
+                Ok(sock) => set_banner(
+                    state,
+                    false,
+                    format!("Compositor ready on {}", sock.display()),
+                ),
+                Err(err) => set_banner(state, true, format!("Compositor launch failed: {err}")),
+            }
+            set_busy(state, None, ctx);
+        }
+        UiAction::StartInstances { ids, compositor } => {
+            if ids.is_empty() {
+                set_banner(state, true, "Select at least one instance to start.");
+                return;
+            }
+            set_busy(
+                state,
+                Some(format!("Starting {} instance(s)...", ids.len())),
+                ctx,
+            );
+
+            // Auto-ensure compositor is running first so every started Android container attaches cleanly.
+            let wayland_sock = match ensure_compositor_running(&compositor) {
+                Ok(sock) => Some(sock.to_string_lossy().into_owned()),
+                Err(err) => {
+                    set_banner(state, true, format!("Could not launch compositor: {err}"));
+                    set_busy(state, None, ctx);
+                    return;
+                }
+            };
+
+            let store = InstanceStore::new(paths.clone());
+            let mut started = 0usize;
+            let mut errors = Vec::new();
+            let mut unconfirmed = Vec::new();
+            for (i, id) in ids.iter().enumerate() {
+                set_busy(
+                    state,
+                    Some(format!("Booting `{id}` ({}/{})...", i + 1, ids.len())),
+                    ctx,
+                );
+                let cfg = match store.load(id) {
+                    Ok(cfg) => cfg,
+                    Err(err) => {
+                        errors.push(format!("{id}: {err}"));
+                        continue;
+                    }
+                };
+                let result = guard::rpc_call(
+                    &paths.daemon_socket(),
+                    &DaemonRequest::StartInstance {
+                        config: cfg,
+                        wayland_socket: wayland_sock.clone(),
+                    },
+                    Some(START_TIMEOUT),
+                );
+                match classify_start(result) {
+                    Outcome::Confirmed(_) => {
+                        started += 1;
+                        if ids.len() > 1 {
+                            std::thread::sleep(Duration::from_millis(800));
+                        }
+                    }
+                    Outcome::Failed(msg) => errors.push(format!("{id}: {msg}")),
+                    Outcome::Unknown(msg) => unconfirmed.push(format!("{id}: {msg}")),
+                }
+            }
+
+            let mode = match compositor.mode {
+                LayoutMode::MultiGrid => "Multi-Grid",
+                LayoutMode::SingleWindows => "Single Window",
+            };
+            let (is_error, msg) = batch_summary(
+                "Started",
+                started,
+                ids.len(),
+                &errors,
+                &unconfirmed,
+                &format!("into {mode} — press F7 Audio, F8 Sync, F9 Grid/Single."),
+            );
+            set_banner(state, is_error, msg);
+            set_busy(state, None, ctx);
+        }
+        UiAction::StopInstance { id, force } => {
+            set_busy(state, Some(format!("Stopping `{id}`...")), ctx);
+            let result = guard::rpc_call(
+                &paths.daemon_socket(),
+                &DaemonRequest::StopInstance {
+                    instance_id: id.clone(),
+                    force,
+                },
+                Some(CONTROL_TIMEOUT),
+            );
+            report_control("Stop", &id, result, state);
+            set_busy(state, None, ctx);
+        }
+        UiAction::StopAllRunning => {
+            set_busy(state, Some("Stopping all running instances...".into()), ctx);
+            let running_ids: Vec<String> = state
+                .lock()
+                .ok()
+                .map(|g| active_ids(&g.live_status))
+                .unwrap_or_default();
+            if running_ids.is_empty() {
+                set_banner(state, false, "No running instances to stop.");
+                set_busy(state, None, ctx);
+                return;
+            }
+            let mut stopped = 0usize;
+            let mut errors = Vec::new();
+            let mut unconfirmed = Vec::new();
+            for id in &running_ids {
+                let result = guard::rpc_call(
+                    &paths.daemon_socket(),
+                    &DaemonRequest::StopInstance {
+                        instance_id: id.clone(),
+                        force: false,
+                    },
+                    Some(CONTROL_TIMEOUT),
+                );
+                match classify_control(result) {
+                    Outcome::Confirmed(_) => stopped += 1,
+                    Outcome::Failed(msg) => errors.push(format!("{id}: {msg}")),
+                    Outcome::Unknown(msg) => unconfirmed.push(format!("{id}: {msg}")),
+                }
+            }
+            let (is_error, msg) = batch_summary(
+                "Stopped",
+                stopped,
+                running_ids.len(),
+                &errors,
+                &unconfirmed,
+                "",
+            );
+            set_banner(state, is_error, msg);
+            set_busy(state, None, ctx);
+        }
+        UiAction::FreezeInstance(id) => {
+            set_busy(state, Some(format!("Freezing `{id}`...")), ctx);
+            let result = guard::rpc_call(
+                &paths.daemon_socket(),
+                &DaemonRequest::FreezeInstance {
+                    instance_id: id.clone(),
+                },
+                Some(CONTROL_TIMEOUT),
+            );
+            report_control("Freeze", &id, result, state);
+            set_busy(state, None, ctx);
+        }
+        UiAction::ThawInstance(id) => {
+            set_busy(state, Some(format!("Resuming `{id}`...")), ctx);
+            let result = guard::rpc_call(
+                &paths.daemon_socket(),
+                &DaemonRequest::ThawInstance {
+                    instance_id: id.clone(),
+                },
+                Some(CONTROL_TIMEOUT),
+            );
+            report_control("Resume", &id, result, state);
+            set_busy(state, None, ctx);
+        }
+        UiAction::CreateBatch(params) => {
+            set_busy(
+                state,
+                Some(format!("Creating {} instance(s)...", params.count)),
+                ctx,
+            );
+            let store = InstanceStore::new(paths.clone());
+            let mut created = Vec::new();
+            let mut err_msg = None;
+            let count = params.count.clamp(1, 16);
+
+            for idx in 1..=count {
+                let name = if count == 1 {
+                    params.base_name.trim().to_string()
+                } else {
+                    format!("{}-{idx}", params.base_name.trim())
+                };
+                match store.create_configured(&name, &params.image_name, params.preset, |cfg| {
+                    cfg.data_template = params.template.clone();
+                    cfg.display.width = params.width;
+                    cfg.display.height = params.height;
+                    cfg.display.dpi = params.dpi;
+                    cfg.resources.memory_max_mb = params.ram_max_mb;
+                    cfg.resources.memory_high_mb = (params.ram_max_mb * 3 / 4).max(1024);
+                    cfg.resources.cpu_quota_percent = params.cpu_quota_percent;
+                    cfg.eco_mode.background_fps = params.eco_fps;
+                    if !params.arm_bridge.is_empty() {
+                        cfg.extra_props.insert(
+                            "ro.dalvik.vm.native.bridge".into(),
+                            params.arm_bridge.clone(),
+                        );
+                    }
+                }) {
+                    Ok(cfg) => {
+                        created.push(cfg.id);
+                    }
+                    Err(err) => {
+                        err_msg = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = err_msg {
+                set_banner(
+                    state,
+                    true,
+                    format!("Created {} before error: {err}", created.len()),
+                );
+            } else {
+                set_banner(
+                    state,
+                    false,
+                    format!(
+                        "Created {} instance(s): {}",
+                        created.len(),
+                        created.join(", ")
+                    ),
+                );
+            }
+            set_busy(state, None, ctx);
+        }
+        UiAction::SaveInstanceConfig(cfg) => {
+            let store = InstanceStore::new(paths.clone());
+            match store.save(&cfg) {
+                Ok(()) => set_banner(
+                    state,
+                    false,
+                    format!("Saved settings for `{}` (applies on next start).", cfg.id),
+                ),
+                Err(err) => set_banner(state, true, format!("Failed to save config: {err}")),
+            }
+        }
+        UiAction::DeleteInstance(id) => {
+            set_busy(state, Some(format!("Deleting `{id}`...")), ctx);
+            if let Err(err) = guard::guard_instance_op(
+                paths,
+                &paths.daemon_socket(),
+                &id,
+                &format!("delete instance `{id}`"),
+            ) {
+                set_banner(state, true, err.to_string());
+                set_busy(state, None, ctx);
+                return;
+            }
+            let store = InstanceStore::new(paths.clone());
+            match store.delete(&id) {
+                Ok(()) => set_banner(state, false, format!("Deleted instance `{id}`.")),
+                Err(err) => set_banner(state, true, format!("Delete failed: {err}")),
+            }
+            set_busy(state, None, ctx);
+        }
+        UiAction::CaptureTemplate {
+            name,
+            source_instance,
+            description,
+            overwrite,
+        } => {
+            set_busy(
+                state,
+                Some(format!(
+                    "Capturing Game-Template `{name}` from `{source_instance}` via PolicyKit (Btrfs Reflink)..."
+                )),
+                ctx,
+            );
+            // Check before asking for PolicyKit authorization; the privileged CLI checks again.
+            let precheck = InstanceStore::new(paths.clone())
+                .load(&source_instance)
+                .and_then(|src| {
+                    guard::guard_capture(paths, &paths.daemon_socket(), &src, &name, overwrite)
+                });
+            if let Err(err) = precheck {
+                set_banner(state, true, format!("Template capture refused: {err}"));
+                set_busy(state, None, ctx);
+                return;
+            }
+            match run_template_capture_pkexec(
+                paths,
+                &name,
+                &source_instance,
+                &description,
+                overwrite,
+            ) {
+                Ok(msg) => set_banner(state, false, msg),
+                Err(err) => set_banner(state, true, format!("Template capture failed: {err}")),
+            }
+            set_busy(state, None, ctx);
+        }
+        UiAction::DeleteTemplate(name) => {
+            if let Err(err) = guard::guard_template_delete(paths, &name) {
+                set_banner(state, true, err.to_string());
+                return;
+            }
+            let tstore = TemplateStore::new(paths.clone());
+            match tstore.delete(&name) {
+                Ok(()) => set_banner(state, false, format!("Deleted template `{name}`.")),
+                Err(err) => set_banner(
+                    state,
+                    true,
+                    format!("Delete template failed (may need sudo if captured as root): {err}"),
+                ),
+            }
+        }
+        UiAction::DownloadBaseImage(channel) => {
+            let (name, label) = match channel {
+                ImageChannel::Gapps => ("lineage-20-gapps-x86_64", "LineageOS 20 (GAPPS)"),
+                ImageChannel::Vanilla => ("lineage-20-vanilla-x86_64", "LineageOS 20 (Vanilla)"),
+            };
+            set_busy(
+                state,
+                Some(format!(
+                    "Downloading {label} system & vendor images (~1.2 GB)..."
+                )),
+                ctx,
+            );
+            match download_lineage_image(paths, name, channel) {
+                Ok(manifest) => set_banner(
+                    state,
+                    false,
+                    format!(
+                        "Installed Android {} base image `{}`.",
+                        manifest.android_version, manifest.name
+                    ),
+                ),
+                Err(err) => set_banner(state, true, format!("Image download failed: {err}")),
+            }
+            set_busy(state, None, ctx);
+        }
+        UiAction::InstallArm64(engine) => {
+            let is_houdini = engine == "houdini";
+            let label = if is_houdini {
+                "libhoudini"
+            } else {
+                "libndk_translation"
+            };
+            set_busy(
+                state,
+                Some(format!(
+                    "Downloading & installing Android 13 {label} (~70 MB)..."
+                )),
+                ctx,
+            );
+            let res = if is_houdini {
+                install_libhoudini_overlay(paths)
+            } else {
+                install_libndk_overlay(paths)
+            };
+            match res {
+                Ok(_) => set_banner(
+                    state,
+                    false,
+                    format!("Installed ARM64 translation layer ({label})."),
+                ),
+                Err(err) => set_banner(state, true, format!("ARM64 install failed: {err}")),
+            }
+            set_busy(state, None, ctx);
+        }
+    }
+    let _ = socket_name;
+}
+
+fn refresh_snapshot(paths: &FerroPaths, socket_name: &str, state: &Arc<Mutex<UiSnapshot>>) {
+    let inst_store = InstanceStore::new(paths.clone());
+    let tpl_store = TemplateStore::new(paths.clone());
+    let img_store = ImageStore::new(paths.clone());
+
+    let instances = inst_store.list().unwrap_or_default();
+    let templates = tpl_store.list().unwrap_or_default();
+    let images = img_store.list_images().unwrap_or_default();
+
+    let (daemon_online, daemon_pid, daemon_version) =
+        match send_daemon_request(&paths.daemon_socket(), &DaemonRequest::Ping) {
+            Ok(DaemonResponse::Pong { version, pid, .. }) => (true, Some(pid), Some(version)),
+            _ => (false, None, None),
+        };
+
+    let mut live_status = HashMap::new();
+    let mut status_available = false;
+    if daemon_online
+        && let Ok(DaemonResponse::InstanceList { instances: running }) =
+            send_daemon_request(&paths.daemon_socket(), &DaemonRequest::ListInstances)
+    {
+        status_available = true;
+        for st in running {
+            live_status.insert(st.id.clone(), st);
+        }
+    }
+
+    let compositor_online = wayland_socket_path(socket_name)
+        .map(|sock| wayland::probe_socket(&sock).is_ok())
+        .unwrap_or(false);
+    let has_arm64_overlay = paths.overlays_dir().join("libhoudini").exists()
+        || paths.overlays_dir().join("libndk_translation").exists();
+
+    if let Ok(mut g) = state.lock() {
+        g.daemon_online = daemon_online;
+        g.status_available = status_available;
+        g.daemon_pid = daemon_pid;
+        g.daemon_version = daemon_version;
+        g.compositor_online = compositor_online;
+        g.has_arm64_overlay = has_arm64_overlay;
+        g.instances = instances;
+        g.live_status = live_status;
+        g.templates = templates;
+        g.images = images;
+        g.last_refresh = Some(Instant::now());
+    }
+}
+
+pub fn send_daemon_request(socket_path: &Path, req: &DaemonRequest) -> Result<DaemonResponse> {
+    guard::rpc_call(socket_path, req, Some(QUERY_TIMEOUT)).map_err(|e| anyhow!(e))
+}
+
+/// Result of one daemon request, split by what is known about its effect.
+#[derive(Debug)]
+enum Outcome {
+    /// The daemon confirmed the change.
+    Confirmed(String),
+    /// The daemon refused it, or it was never delivered.
+    Failed(String),
+    /// The request may have been applied, but no valid confirmation arrived.
+    Unknown(String),
+}
+
+fn classify_failure(failure: RpcFailure) -> Outcome {
+    match failure {
+        RpcFailure::Unconfirmed(_) => Outcome::Unknown(format!("{failure} — check its status")),
+        other => Outcome::Failed(other.to_string()),
+    }
+}
+
+fn classify_start(result: std::result::Result<DaemonResponse, RpcFailure>) -> Outcome {
+    match result {
+        Ok(DaemonResponse::InstanceStatus { instance }) => match instance.state {
+            InstanceState::Failed | InstanceState::Stopped | InstanceState::Stopping => {
+                Outcome::Failed(format!("ferrodroidd reports it as {:?}", instance.state))
+            }
+            _ => Outcome::Confirmed(format!("`{}` is {:?}", instance.id, instance.state)),
+        },
+        Ok(DaemonResponse::Error { message }) => Outcome::Failed(message),
+        Ok(other) => Outcome::Unknown(format!(
+            "unexpected `{}` answer from ferrodroidd — check its status",
+            guard::response_kind(&other)
+        )),
+        Err(failure) => classify_failure(failure),
+    }
+}
+
+fn classify_control(result: std::result::Result<DaemonResponse, RpcFailure>) -> Outcome {
+    match result {
+        Ok(DaemonResponse::Ok { message }) => Outcome::Confirmed(message),
+        Ok(DaemonResponse::Error { message }) => Outcome::Failed(message),
+        Ok(other) => Outcome::Unknown(format!(
+            "unexpected `{}` answer from ferrodroidd — check its status",
+            guard::response_kind(&other)
+        )),
+        Err(failure) => classify_failure(failure),
+    }
+}
+
+fn report_control(
+    verb: &str,
+    id: &str,
+    result: std::result::Result<DaemonResponse, RpcFailure>,
+    state: &Arc<Mutex<UiSnapshot>>,
+) {
+    match classify_control(result) {
+        Outcome::Confirmed(message) => set_banner(state, false, message),
+        Outcome::Failed(message) => {
+            set_banner(state, true, format!("{verb} `{id}` failed: {message}"))
+        }
+        Outcome::Unknown(message) => set_banner(
+            state,
+            true,
+            format!("{verb} `{id}` not confirmed: {message}"),
+        ),
+    }
+}
+
+/// Instances the daemon reports in any state other than `stopped`.
+fn active_ids(live: &HashMap<String, InstanceStatus>) -> Vec<String> {
+    let mut ids: Vec<String> = live
+        .values()
+        .filter(|s| guard::is_active(s.state))
+        .map(|s| s.id.clone())
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Banner text for a batch: only confirmed successes are counted.
+fn batch_summary(
+    verb: &str,
+    confirmed: usize,
+    total: usize,
+    errors: &[String],
+    unconfirmed: &[String],
+    success_suffix: &str,
+) -> (bool, String) {
+    if errors.is_empty() && unconfirmed.is_empty() {
+        let mut msg = format!("{verb} {confirmed} instance(s)");
+        if !success_suffix.is_empty() {
+            msg.push(' ');
+            msg.push_str(success_suffix);
+        } else {
+            msg.push('.');
+        }
+        return (false, msg);
+    }
+    let mut msg = format!("{verb} {confirmed} of {total} instance(s).");
+    if !errors.is_empty() {
+        msg.push_str(&format!(" Failed: {}.", errors.join(" | ")));
+    }
+    if !unconfirmed.is_empty() {
+        msg.push_str(&format!(" Unconfirmed: {}.", unconfirmed.join(" | ")));
+    }
+    (true, msg)
+}
+
+fn find_sibling_binary(name: &str) -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let candidate = dir.join(name);
+        if candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn wayland_socket_path(socket_name: &str) -> Result<PathBuf> {
+    wayland::socket_path(wayland::runtime_dir_from_env().as_deref(), socket_name)
+}
+
+fn ensure_compositor_running(settings: &CompositorSettings) -> Result<PathBuf> {
+    let sock = wayland_socket_path(&settings.socket_name)?;
+    if wayland::probe_socket(&sock).is_ok() {
+        return Ok(sock);
+    }
+
+    let cli_bin = find_sibling_binary("ferrodroid");
+    let mode_arg = match settings.mode {
+        LayoutMode::MultiGrid => "grid",
+        LayoutMode::SingleWindows => "single",
+    };
+
+    info!(bin = %cli_bin.display(), socket = %settings.socket_name, "spawning FerroDroid compositor");
+    Command::new(&cli_bin)
+        .args([
+            "compositor",
+            "--socket-name",
+            &settings.socket_name,
+            "--mode",
+            mode_arg,
+            "--fps",
+            &settings.focused_fps.to_string(),
+            "--eco-fps",
+            &settings.eco_fps.to_string(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to spawn `{}`", cli_bin.display()))?;
+
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(120));
+        if wayland::probe_socket(&sock).is_ok() {
+            return Ok(sock);
+        }
+    }
+    Err(anyhow!(
+        "timed out waiting for compositor socket {}",
+        sock.display()
+    ))
+}
+
+fn spawn_daemon_pkexec(paths: &FerroPaths) -> Result<()> {
+    let daemon_bin = find_sibling_binary("ferrodroidd");
+    Command::new("pkexec")
+        .arg(&daemon_bin)
+        .arg("--data-dir")
+        .arg(&paths.data_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to launch pkexec {}", daemon_bin.display()))?;
+    Ok(())
+}
+
+fn run_template_capture_pkexec(
+    paths: &FerroPaths,
+    name: &str,
+    source_instance: &str,
+    description: &str,
+    overwrite: bool,
+) -> Result<String> {
+    let cli_bin = find_sibling_binary("ferrodroid");
+    let mut cmd = Command::new("pkexec");
+    cmd.arg(&cli_bin)
+        .arg("--data-dir")
+        .arg(&paths.data_root)
+        // pkexec clears the environment; keep the daemon socket the UI checked against.
+        .arg("--runtime-dir")
+        .arg(&paths.runtime_dir)
+        .args([
+            "template",
+            "capture",
+            name,
+            "--from",
+            source_instance,
+            "--description",
+            description,
+        ]);
+    if overwrite {
+        cmd.arg("--overwrite");
+    }
+
+    let out = cmd
+        .output()
+        .context("failed to run pkexec template capture")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        warn!(%stderr, status = ?out.status, "template capture failed");
+        return Err(anyhow!(
+            "{}",
+            pkexec_failure_message(out.status.code(), &stderr)
+        ));
+    }
+    Ok(format!(
+        "Captured shared Game-Template `{name}` from `{source_instance}`!"
+    ))
+}
+
+/// pkexec exits with 126 when authorization is dismissed or denied and 127 when it
+/// cannot run the program; otherwise the status comes from `ferrodroid` itself.
+fn pkexec_failure_message(code: Option<i32>, stderr: &str) -> String {
+    let stderr = stderr.trim();
+    match (code, stderr.is_empty()) {
+        (Some(126), true) => "authorization was dismissed or denied; nothing was captured".into(),
+        (Some(127), true) => "pkexec could not run the ferrodroid CLI; nothing was captured".into(),
+        (_, false) => stderr.to_string(),
+        (Some(code), true) => format!("the capture exited with status {code} without output"),
+        (None, true) => "the capture was terminated by a signal".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrodroid_core::{BackendKind, InstanceMetrics};
+
+    fn status(id: &str, state: InstanceState) -> InstanceStatus {
+        InstanceStatus {
+            id: id.into(),
+            name: id.into(),
+            backend: BackendKind::LinuxContainer,
+            state,
+            ip_address: "10.0.0.2".into(),
+            adb_port: 5555,
+            wayland_socket: None,
+            metrics: InstanceMetrics::default(),
+        }
+    }
+
+    #[test]
+    fn launch_requires_confirmed_inactive_state() {
+        let mut snap = UiSnapshot {
+            daemon_online: true,
+            ..Default::default()
+        };
+        assert!(!snap.can_start("a"));
+        snap.status_available = true;
+        assert!(snap.can_start("a"));
+        for state in [
+            InstanceState::Starting,
+            InstanceState::Running,
+            InstanceState::Frozen,
+            InstanceState::Stopping,
+            InstanceState::Failed,
+        ] {
+            snap.live_status.insert("a".into(), status("a", state));
+            assert!(!snap.can_start("a"));
+            assert!(snap.has_active_instances());
+        }
+        snap.live_status
+            .insert("a".into(), status("a", InstanceState::Stopped));
+        assert!(snap.can_start("a"));
+        assert!(!snap.has_active_instances());
+    }
+
+    #[test]
+    fn start_counts_only_confirmed_live_states() {
+        let ok = Ok(DaemonResponse::InstanceStatus {
+            instance: status("a", InstanceState::Starting),
+        });
+        assert!(matches!(classify_start(ok), Outcome::Confirmed(_)));
+        let failed = Ok(DaemonResponse::InstanceStatus {
+            instance: status("a", InstanceState::Failed),
+        });
+        assert!(matches!(classify_start(failed), Outcome::Failed(_)));
+        let wrong = Ok(DaemonResponse::Ok {
+            message: "x".into(),
+        });
+        assert!(matches!(classify_start(wrong), Outcome::Unknown(_)));
+        let timeout = Err(RpcFailure::Unconfirmed("timeout".into()));
+        assert!(matches!(classify_start(timeout), Outcome::Unknown(_)));
+        let offline = Err(RpcFailure::Offline("no socket".into()));
+        assert!(matches!(classify_start(offline), Outcome::Failed(_)));
+    }
+
+    #[test]
+    fn control_requests_need_an_ok_answer() {
+        let ok = Ok(DaemonResponse::Ok {
+            message: "stopped".into(),
+        });
+        assert!(matches!(classify_control(ok), Outcome::Confirmed(m) if m == "stopped"));
+        let err = Ok(DaemonResponse::Error {
+            message: "busy".into(),
+        });
+        assert!(matches!(classify_control(err), Outcome::Failed(m) if m == "busy"));
+        let odd = Ok(DaemonResponse::InstanceList { instances: vec![] });
+        assert!(matches!(classify_control(odd), Outcome::Unknown(_)));
+        let lost = Err(RpcFailure::Unconfirmed("closed".into()));
+        assert!(matches!(classify_control(lost), Outcome::Unknown(_)));
+    }
+
+    #[test]
+    fn stop_all_targets_only_active_instances() {
+        let mut live = HashMap::new();
+        for (id, st) in [
+            ("b", InstanceState::Running),
+            ("a", InstanceState::Frozen),
+            ("c", InstanceState::Stopped),
+            ("d", InstanceState::Failed),
+        ] {
+            live.insert(id.to_string(), status(id, st));
+        }
+        assert_eq!(active_ids(&live), vec!["a", "b", "d"]);
+    }
+
+    #[test]
+    fn batch_summary_is_honest() {
+        let (err, msg) = batch_summary("Started", 2, 2, &[], &[], "into Multi-Grid.");
+        assert!(!err);
+        assert_eq!(msg, "Started 2 instance(s) into Multi-Grid.");
+
+        let (err, msg) = batch_summary(
+            "Stopped",
+            1,
+            3,
+            &["b: busy".into()],
+            &["c: no answer".into()],
+            "",
+        );
+        assert!(err);
+        assert!(msg.starts_with("Stopped 1 of 3"), "{msg}");
+        assert!(msg.contains("Failed: b: busy") && msg.contains("Unconfirmed: c: no answer"));
+    }
+
+    #[test]
+    fn pkexec_failures_are_explained() {
+        assert!(pkexec_failure_message(Some(126), "").contains("dismissed"));
+        assert!(pkexec_failure_message(Some(127), " ").contains("could not run"));
+        assert_eq!(
+            pkexec_failure_message(Some(1), "Error: busy\n"),
+            "Error: busy"
+        );
+        assert!(pkexec_failure_message(Some(3), "").contains("status 3"));
+        assert!(pkexec_failure_message(None, "").contains("signal"));
+    }
+}
