@@ -164,7 +164,7 @@ A separate eight-guest check used **16.15 GiB** of allocated storage including A
 - **Display and audio.** Guest-side Eco pacing depends on the Android build. After a compositor crash, a frame cap may persist until the guest restarts. Audio focus depends on stream order. Without a usable host audio socket, Android starts with silent audio.
 - **Host access.** Keep the data directory private. Anyone with daemon access can start containers and run commands as root inside them. Use only trusted images. Avoid changing storage from a second mount namespace while guests are active.
 
-See the [release checklist](ROADMAP.md) for open tests and planned work.
+See the [roadmap](ROADMAP.md) for alpha blockers, playtests and planned features.
 
 ## How it fits together
 
@@ -206,7 +206,9 @@ bash contrib/systemd.sh remove
 
 ## Development
 
-Run the [workspace checks](ROADMAP.md#integration-checks) before submitting changes. For a bug report, include the commit, kernel, GPU, desktop session, image, steps to reproduce and expected behavior. Remove account IDs, tokens and personal paths from logs.
+Run the [workspace checks](ROADMAP.md#integration-checks) before submitting changes. Keep custom `FERRODROID_DATA` and `FERRODROID_RUNTIME` directories outside the checkout. Review `git diff --cached` before committing.
+
+For a bug report, include the commit, kernel, GPU, desktop session, image, steps to reproduce and expected behavior. Remove account IDs, tokens and personal paths from logs and screenshots. Keep guest data and templates private.
 
 ## License
 

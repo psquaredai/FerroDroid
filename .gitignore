@@ -1,16 +1,75 @@
 # Rust build artifacts
-/target
-**/*.rs.bk
+target/
+*.rs.bk
 *.pdb
 
-# Local runtime & downloaded images / APKs (never commit proprietary binaries)
+# Local FerroDroid data and runtime roots. Keep docs/images/ visible.
+/.ferrodroid/
+/data/
+/runtime/
+/images/
+instances/
+templates/
+overlays/
+launcher-groups.toml
+.launcher-groups.*.tmp
+instance.toml
+template.toml
+image.toml
+*.sock
+*.sock.lock
+*.pid
+
+# Android downloads, game files and backups
+.download/
 *.img
 *.zip
+*.tar
 *.tar.gz
+*.tar.xz
+*.tar.zst
+*.tgz
 *.apk
+*.apks
+*.xapk
+*.apkm
+*.obb
+
+# Local diagnostics and Android profiles
 *.log
+*.log.*
+*.trace
+*.hprof
+*.dmp
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+
+# Credentials, signing keys and machine-specific settings
 .env
 .env.*
+.envrc
+.secrets/
+.ssh/
+.android/
+.cargo/credentials
+.cargo/credentials.toml
+id_rsa
+id_ed25519
+id_ecdsa
+*.kdbx
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+adbkey
+adbkey.pub
+local.properties
 
 # Editor & OS files
 .DS_Store
