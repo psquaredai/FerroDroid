@@ -57,8 +57,12 @@ pub async fn run_rpc_server(
     let listener = UnixListener::from_std(std_listener)?;
 
     let limits = ServerLimits::default();
+    let backend = LinuxContainerBackend::new(paths);
+    // Guests of an earlier run are never adopted or killed; operations on them are refused
+    // with a recovery procedure until nothing of them remains.
+    backend.report_leftovers();
     let ctx = Arc::new(ServerContext {
-        backend: LinuxContainerBackend::new(paths),
+        backend,
         policy,
         limits,
         slots: Arc::new(Semaphore::new(limits.max_connections)),
@@ -457,6 +461,71 @@ mod tests {
             + "\n";
         let msg = error_text(roundtrip(&mut stream, req.as_bytes()).await);
         assert!(msg.contains("not active"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn leftover_guest_recovery_errors_reach_the_client() {
+        use crate::container::ProcIdentity;
+        use crate::recovery::{OwnershipRecord, RecordStore};
+        use ferrodroid_core::{DevicePreset, InstanceConfig, InstanceState};
+
+        let server = start_server(
+            AccessPolicy::new(uid(), AccessSource::OwnUid),
+            ServerLimits::default(),
+        );
+        // Restart state fixture: an earlier daemon run recorded a guest whose init is this
+        // test process. It is alive, so the new daemon must neither adopt nor signal it.
+        let id = "recovery-fixture-guest";
+        let me = ProcIdentity::capture(std::path::Path::new("/proc"), std::process::id())
+            .expect("own process identity");
+        let config = InstanceConfig::new(id, "test-image", 7, DevicePreset::default());
+        let run_dir = server.socket.parent().unwrap();
+        RecordStore::new(run_dir)
+            .write(&OwnershipRecord::new("earlier-run", &config, Some(me)))
+            .unwrap();
+
+        let mut stream = UnixStream::connect(&server.socket).await.unwrap();
+        match roundtrip(&mut stream, &line(&DaemonRequest::ListInstances)).await {
+            DaemonResponse::InstanceList { instances } => {
+                assert_eq!(instances.len(), 1);
+                assert_eq!(instances[0].id, id);
+                assert_eq!(instances[0].state, InstanceState::Failed);
+                assert_eq!(instances[0].metrics.pid, Some(me.pid));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let stop = DaemonRequest::StopInstance {
+            instance_id: id.into(),
+            force: true,
+        };
+        let msg = error_text(roundtrip(&mut stream, &line(&stop)).await);
+        for expected in [
+            "cannot stop: instance `recovery-fixture-guest`",
+            "does not adopt or kill unknown processes",
+            "network slot 7",
+            &format!("sudo kill -KILL {}", me.pid),
+        ] {
+            assert!(msg.contains(expected), "missing {expected:?} in {msg}");
+        }
+
+        let exec = DaemonRequest::Exec {
+            instance_id: id.into(),
+            args: vec!["getprop".into()],
+        };
+        let msg = error_text(roundtrip(&mut stream, &line(&exec)).await);
+        assert!(msg.contains("cannot run a command"), "{msg}");
+        let freeze = DaemonRequest::FreezeInstance {
+            instance_id: id.into(),
+        };
+        let msg = error_text(roundtrip(&mut stream, &line(&freeze)).await);
+        assert!(msg.contains("cannot freeze"), "{msg}");
+        assert!(
+            run_dir
+                .join("lifecycle")
+                .join(format!("{id}.json"))
+                .exists()
+        );
     }
 
     #[tokio::test]

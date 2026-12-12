@@ -5,6 +5,7 @@ mod container;
 mod net;
 mod overlayfs;
 mod props;
+mod recovery;
 mod server;
 mod socket;
 mod validate;
@@ -12,10 +13,13 @@ mod validate;
 use anyhow::Result;
 use clap::Parser;
 use ferrodroid_core::FerroPaths;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use tracing::{info, warn};
+use tracing::{Metadata, info, warn};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
+use tracing_subscriber::util::SubscriberInitExt;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -49,18 +53,68 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    log_subscriber(
+        io::stdout,
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    )
+    .init();
 
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("Error: {err:?}");
+            // `eprintln!` would panic if stderr is gone as well.
+            let _ = writeln!(io::stderr(), "Error: {err:?}");
             exit_code_for(&err)
         }
+    }
+}
+
+/// Builds the daemon's log subscriber. Log output may disappear at any time: the launcher
+/// that spawned the daemon exits, journald restarts or a terminal closes. Writes then fail
+/// with `EPIPE`, and tracing's own error report would panic once stderr is gone too, in the
+/// middle of a start or stop. Every write therefore goes through [`LossyWriter`] and
+/// internal error reports are off: a lost log line is dropped, never propagated.
+pub(crate) fn log_subscriber<M>(
+    make_writer: M,
+    filter: EnvFilter,
+) -> impl tracing::Subscriber + Send + Sync + 'static
+where
+    M: for<'a> MakeWriter<'a> + Send + Sync + 'static,
+{
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(Lossy(make_writer))
+        .log_internal_errors(false)
+        .finish()
+}
+
+/// Makes writers whose failures are ignored.
+struct Lossy<M>(M);
+
+impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for Lossy<M> {
+    type Writer = LossyWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LossyWriter(self.0.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
+        LossyWriter(self.0.make_writer_for(meta))
+    }
+}
+
+/// A writer that reports every write as complete, whether or not the output still exists.
+pub(crate) struct LossyWriter<W>(W);
+
+impl<W: Write> Write for LossyWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.0.write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
     }
 }
 
@@ -131,9 +185,79 @@ async fn run() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::socket::tests::TestDir;
+    use std::sync::Arc;
+
+    /// A pipe whose read end is closed, like stdout after the launcher or journald went away.
+    pub(crate) fn closed_log_pipe() -> Arc<std::fs::File> {
+        let (read_end, write_end) = nix::unistd::pipe().unwrap();
+        drop(read_end);
+        let sink = std::fs::File::from(write_end);
+        let err = (&sink).write(b"probe").unwrap_err();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::BrokenPipe,
+            "fixture must be closed"
+        );
+        Arc::new(sink)
+    }
+
+    const CLOSED_STREAMS_CHILD: &str = "FERRODROID_TEST_CLOSED_STREAMS";
+
+    /// Runs itself again in a child process whose stdout and stderr have lost their reader,
+    /// as when the launcher that spawned the daemon exits. Logging must neither fail nor
+    /// panic there.
+    #[test]
+    fn logging_survives_closed_stdout_and_stderr() {
+        if std::env::var_os(CLOSED_STREAMS_CHILD).is_some() {
+            let (read_end, write_end) = nix::unistd::pipe().unwrap();
+            drop(read_end);
+            for fd in [1, 2] {
+                nix::unistd::dup2(std::os::fd::AsRawFd::as_raw_fd(&write_end), fd).unwrap();
+            }
+            let subscriber = log_subscriber(io::stdout, EnvFilter::new("trace"));
+            tracing::subscriber::with_default(subscriber, || {
+                for attempt in 0..3 {
+                    info!(attempt, "starting instance");
+                    warn!(attempt, "rolling back");
+                }
+            });
+            let _ = writeln!(io::stderr(), "Error: final report");
+            // Exit before the test harness reports to the closed stdout.
+            std::process::exit(0);
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::logging_survives_closed_stdout_and_stderr",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CLOSED_STREAMS_CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "child logging failed: {status}");
+    }
+
+    #[test]
+    fn closed_log_stream_is_ignored() {
+        let sink = closed_log_pipe();
+        let subscriber = log_subscriber(Arc::clone(&sink), EnvFilter::new("trace"));
+        tracing::subscriber::with_default(subscriber, || {
+            info!(instance = "g1", "written to a closed pipe");
+            warn!(err = "x", "written again");
+            tracing::error!("and once more");
+        });
+
+        let mut writer = LossyWriter(&*sink);
+        assert_eq!(writer.write(b"lost line\n").unwrap(), 10);
+        writer.flush().unwrap();
+    }
 
     #[test]
     fn competing_start_maps_to_no_restart_exit_status() {

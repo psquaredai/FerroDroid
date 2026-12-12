@@ -12,6 +12,7 @@ use nix::sched::{CloneFlags, unshare};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::{ForkResult, Pid, fork, pivot_root, sethostname};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io;
@@ -25,6 +26,7 @@ use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 use crate::cgroups::{self, InstanceCgroup, NamespacePss};
+use crate::recovery::{self, Evidence, Leftover, OwnershipRecord, RecordStore};
 use crate::{binderfs, net, overlayfs, props};
 
 /// Number of distinct container IPs (`10.177.0.<slot % 250 + 2>`); slots that share an IP
@@ -36,7 +38,7 @@ const IP_SLOT_COUNT: u16 = 250;
 // ---------------------------------------------------------------------------------------------
 
 /// A PID plus its kernel start time, so a recycled PID is never mistaken for the container.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProcIdentity {
     pub pid: u32,
     pub start_ticks: u64,
@@ -44,7 +46,7 @@ pub(crate) struct ProcIdentity {
 
 impl ProcIdentity {
     /// Reads `/proc/<pid>/stat`; `None` if the process is gone, a zombie or unreadable.
-    fn capture(proc_root: &Path, pid: u32) -> Option<Self> {
+    pub(crate) fn capture(proc_root: &Path, pid: u32) -> Option<Self> {
         let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
         let (state, start_ticks) = parse_proc_stat(&stat)?;
         if matches!(state, 'Z' | 'X' | 'x') {
@@ -53,7 +55,7 @@ impl ProcIdentity {
         Some(Self { pid, start_ticks })
     }
 
-    fn is_alive(&self, proc_root: &Path) -> bool {
+    pub(crate) fn is_alive(&self, proc_root: &Path) -> bool {
         Self::capture(proc_root, self.pid).is_some_and(|now| now == *self)
     }
 }
@@ -193,6 +195,14 @@ trait ContainerHost: Send + Sync + 'static {
     fn sample_pss(&self, namespaces: &[PathBuf]) -> HashMap<PathBuf, NamespacePss>;
     fn memory_current_bytes(&self, instance_id: &str) -> u64;
     fn cpu_usage_usec(&self, instance_id: &str) -> u64;
+    /// What remains on the host of a guest this daemon does not own: the recorded `init`,
+    /// a populated cgroup and mounts below `instance_runtime_dir`. Must not change anything.
+    fn leftover_evidence(
+        &self,
+        instance_id: &str,
+        instance_runtime_dir: &Path,
+        init: Option<ProcIdentity>,
+    ) -> Evidence;
     /// Called once the instance is registered as running (inside the Tokio runtime).
     fn after_start(&self, _instance_id: &str, _process: ProcIdentity) {}
 }
@@ -340,6 +350,20 @@ impl ContainerHost for LinuxHost {
 
     fn cpu_usage_usec(&self, instance_id: &str) -> u64 {
         InstanceCgroup::for_instance(instance_id).read_cpu_usage_usec()
+    }
+
+    fn leftover_evidence(
+        &self,
+        instance_id: &str,
+        instance_runtime_dir: &Path,
+        init: Option<ProcIdentity>,
+    ) -> Evidence {
+        recovery::probe(
+            &recovery::ProbeRoots::host(),
+            instance_id,
+            instance_runtime_dir,
+            init,
+        )
     }
 
     fn after_start(&self, instance_id: &str, process: ProcIdentity) {
@@ -517,6 +541,10 @@ struct Inner {
     /// One async mutex per instance ID serializes start/stop/freeze/thaw/exit cleanup.
     op_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     next_generation: AtomicU64,
+    /// Ownership records that let a later daemon run recognise guests it does not own.
+    records: RecordStore,
+    /// Identifies this daemon run in ownership records.
+    token: String,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -542,6 +570,34 @@ impl Drop for OpGuard<'_> {
     }
 }
 
+/// Marks an entry `Failed` when a lifecycle operation ends while the entry is still
+/// `Starting` or `Stopping`, for example because the operation panicked. The instance then
+/// never stays stuck in a transitional phase, keeps what it still holds and can be released
+/// with a later stop. Must not log: it may run while a panic unwinds.
+struct PhaseGuard<'a> {
+    inner: &'a Inner,
+    id: &'a str,
+    generation: u64,
+}
+
+impl Drop for PhaseGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.with_entry(self.id, self.generation, |entry| {
+            if matches!(entry.phase, Phase::Starting | Phase::Stopping) {
+                entry.last_error = Some(format!(
+                    "{} was interrupted before it finished; run stop to release what it acquired",
+                    if entry.phase == Phase::Starting {
+                        "start"
+                    } else {
+                        "stop"
+                    }
+                ));
+                entry.phase = Phase::Failed;
+            }
+        });
+    }
+}
+
 /// Linux shared-kernel container backend implementing `EmulatorBackend`.
 /// Provides ultra-low RAM overhead (~200-400 MB idle) and native DMA-BUF GPU sharing.
 ///
@@ -551,7 +607,10 @@ impl Drop for OpGuard<'_> {
 ///   start request until its resources are confirmed released;
 /// - a failed start rolls back everything it acquired; a stop only reports success once the
 ///   container's processes are gone and its mounts, cgroup and veth are released;
-/// - an unexpected exit of Android `init` is detected and cleaned up the same way.
+/// - an unexpected exit of Android `init` is detected and cleaned up the same way;
+/// - an operation that is interrupted never leaves an instance `Starting` or `Stopping`;
+/// - guests left by an earlier daemon run are never adopted or killed: while their
+///   processes or mounts remain, conflicting operations fail with a recovery procedure.
 pub struct LinuxContainerBackend {
     inner: Arc<Inner>,
 }
@@ -565,6 +624,8 @@ impl LinuxContainerBackend {
     fn with_host(paths: FerroPaths, host: Arc<dyn ContainerHost>, timing: Timing) -> Self {
         Self {
             inner: Arc::new(Inner {
+                records: RecordStore::new(&paths.runtime_dir),
+                token: recovery::daemon_token(),
                 paths,
                 host,
                 timing,
@@ -572,6 +633,17 @@ impl LinuxContainerBackend {
                 op_locks: Mutex::new(HashMap::new()),
                 next_generation: AtomicU64::new(1),
             }),
+        }
+    }
+
+    /// Logs every guest an earlier daemon run left behind. They stay untouched.
+    pub fn report_leftovers(&self) {
+        for leftover in self.inner.scan_leftovers() {
+            warn!(
+                instance = %leftover.id,
+                "{}",
+                leftover.blocked_message("guest from an earlier daemon run found")
+            );
         }
     }
 
@@ -599,13 +671,19 @@ impl LinuxContainerBackend {
         }
         let process = {
             let registry = lock(&self.inner.registry);
-            let Some(entry) = registry.get(instance_id) else {
-                bail!("instance `{instance_id}` is not running");
-            };
-            if entry.phase != Phase::Running {
-                bail!("instance `{instance_id}` is {}", entry.phase.label());
+            match registry.get(instance_id) {
+                Some(entry) if entry.phase != Phase::Running => {
+                    bail!("instance `{instance_id}` is {}", entry.phase.label());
+                }
+                Some(entry) => Some(entry.resources.process),
+                None => None,
             }
-            entry.resources.process
+        };
+        let Some(process) = process else {
+            return Err(self
+                .inner
+                .absent_error(instance_id, "cannot run a command", false)
+                .await);
         };
         let Some(process) = process.filter(|p| self.inner.host.is_alive(p)) else {
             bail!("instance `{instance_id}` init process is no longer alive");
@@ -685,9 +763,18 @@ impl EmulatorBackend for LinuxContainerBackend {
     async fn list_statuses(&self) -> Result<Vec<InstanceStatus>> {
         let snapshots = self.inner.snapshots(None);
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || inner.build_statuses(snapshots))
-            .await
-            .map_err(|err| anyhow!("status sampling failed: {err}"))
+        tokio::task::spawn_blocking(move || {
+            let mut statuses = inner.build_statuses(snapshots);
+            for leftover in inner.scan_leftovers() {
+                if statuses.iter().all(|status| status.id != leftover.id) {
+                    statuses.push(leftover_status(&leftover));
+                }
+            }
+            statuses.sort_by(|a, b| a.id.cmp(&b.id));
+            statuses
+        })
+        .await
+        .map_err(|err| anyhow!("status sampling failed: {err}"))
     }
 }
 
@@ -741,6 +828,135 @@ impl Inner {
             entry.phase = Phase::Failed;
             entry.last_error = Some(format!("{err:#}"));
         });
+    }
+
+    fn phase_guard<'a>(&'a self, id: &'a str, generation: u64) -> PhaseGuard<'a> {
+        PhaseGuard {
+            inner: self,
+            id,
+            generation,
+        }
+    }
+
+    fn instance_runtime_dir(&self, id: &str) -> PathBuf {
+        self.paths.runtime_dir.join("instances").join(id)
+    }
+
+    /// Records that this daemon run owns `config.id` and, once spawned, its `init`.
+    fn write_record(&self, config: &InstanceConfig, init: Option<ProcIdentity>) -> Result<()> {
+        self.records
+            .write(&OwnershipRecord::new(&self.token, config, init))
+            .context("cannot record ownership of the instance for a later daemon run")
+    }
+
+    /// Forgets an instance whose resources are confirmed released.
+    fn release_entry(&self, id: &str, generation: u64) {
+        if let Err(err) = self.records.remove(id) {
+            // The record holds nothing; a later daemon run drops it as stale.
+            warn!(instance = id, err = %format!("{err:#}"), "could not remove ownership record");
+        }
+        self.remove_entry(id, generation);
+    }
+
+    /// Guest state of `id` left by an earlier daemon run, if any. With `prune`, a stale
+    /// record of an earlier run is dropped once nothing of its guest remains; only callers
+    /// holding the operation lock of `id` may prune. Blocking I/O.
+    fn find_leftover(&self, id: &str, prune: bool) -> Option<Leftover> {
+        if validate_instance_id(id).is_err() || lock(&self.registry).contains_key(id) {
+            return None;
+        }
+        let (record, record_error) = match self.records.load(id) {
+            Ok(record) => (record, None),
+            Err(err) => (None, Some(err)),
+        };
+        // Ours without an entry: the release finished and only the file removal failed.
+        if record.as_ref().is_some_and(|r| r.daemon == self.token) {
+            return None;
+        }
+        let has_record = record.is_some() || record_error.is_some();
+        let mut evidence = self.host.leftover_evidence(
+            id,
+            &self.instance_runtime_dir(id),
+            record.as_ref().and_then(|r| r.init),
+        );
+        if !has_record {
+            // Without a record nothing suggests a guest; only what is really there counts.
+            evidence.unknown.clear();
+        }
+        if evidence.is_empty() && record_error.is_none() {
+            if record.is_some() && prune {
+                match self.records.remove(id) {
+                    Ok(()) => info!(
+                        instance = id,
+                        "dropped the ownership record of an earlier daemon run; nothing of its guest remains"
+                    ),
+                    Err(err) => {
+                        warn!(instance = id, err = %format!("{err:#}"), "could not remove stale ownership record");
+                    }
+                }
+            }
+            return None;
+        }
+        Some(Leftover {
+            id: id.to_string(),
+            record,
+            record_path: self.records.path(id),
+            record_error,
+            evidence,
+        })
+    }
+
+    /// Leftovers of every instance recorded by an earlier daemon run. Blocking I/O.
+    fn scan_leftovers(&self) -> Vec<Leftover> {
+        self.records
+            .ids()
+            .iter()
+            .filter_map(|id| self.find_leftover(id, false))
+            .collect()
+    }
+
+    async fn leftover_of(self: &Arc<Self>, id: &str, prune: bool) -> Result<Option<Leftover>> {
+        let inner = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || inner.find_leftover(&id, prune))
+            .await
+            .map_err(|err| anyhow!("leftover check failed: {err}"))
+    }
+
+    /// The error for an operation on an instance this daemon has no entry for.
+    async fn absent_error(self: &Arc<Self>, id: &str, action: &str, prune: bool) -> anyhow::Error {
+        match self.leftover_of(id, prune).await {
+            Ok(Some(leftover)) => anyhow!(leftover.blocked_message(action)),
+            Ok(None) => anyhow!("instance `{id}` is not running"),
+            Err(err) => err,
+        }
+    }
+
+    /// Refuses a start that could collide with a guest left by an earlier daemon run.
+    fn check_leftovers(&self, config: &InstanceConfig) -> Result<()> {
+        if let Some(leftover) = self.find_leftover(&config.id, true) {
+            bail!(leftover.blocked_message("cannot start"));
+        }
+        let key = slot_key(config.network.slot);
+        for leftover in self.scan_leftovers() {
+            if leftover.id == config.id {
+                continue;
+            }
+            match leftover.slot() {
+                Some(slot) if slot_key(slot) != key => {}
+                Some(_) => bail!(leftover.blocked_message(&format!(
+                    "cannot start instance `{}` on network slot {} (IP {})",
+                    config.id,
+                    config.network.slot,
+                    config.network.ip_address()
+                ))),
+                None => bail!(leftover.blocked_message(&format!(
+                    "cannot start instance `{}` while a network slot conflict cannot be ruled out",
+                    config.id
+                ))),
+            }
+        }
+        Ok(())
     }
 
     /// Atomically claims the instance ID and its network slot.
@@ -807,8 +1023,14 @@ impl Inner {
 
         let id = config.id.clone();
         let _op = self.lock_op(&id).await;
+        let inner = Arc::clone(&self);
+        let checked = config.clone();
+        tokio::task::spawn_blocking(move || inner.check_leftovers(&checked))
+            .await
+            .map_err(|err| anyhow!("leftover check failed: {err}"))??;
         let generation =
             self.reserve(&config, desktop.as_ref().map(|d| d.display_name.as_str()))?;
+        let _phase = self.phase_guard(&id, generation);
 
         let worker = Arc::clone(&self);
         let outcome =
@@ -834,7 +1056,7 @@ impl Inner {
                 warn!(instance = %id, err = %format!("{err:#}"), "start failed, rolling back");
                 match self.reclaim(&id, generation, true).await {
                     Ok(()) => {
-                        self.remove_entry(&id, generation);
+                        self.release_entry(&id, generation);
                         Err(err.context(format!(
                             "failed to start instance `{id}`; all acquired resources were released"
                         )))
@@ -859,6 +1081,7 @@ impl Inner {
         desktop: Option<DesktopSockets>,
     ) -> Result<ProcIdentity> {
         let id = config.id.as_str();
+        self.write_record(config, None)?;
         self.host.ensure_not_orphaned(id)?;
         let (system_img, vendor_img) = self.host.resolve_image(&config.image_name)?;
 
@@ -942,6 +1165,7 @@ impl Inner {
             r.process = Some(process);
             r.pid_namespace = namespace;
         });
+        self.write_record(config, Some(process))?;
 
         // 6. Isolated network namespace. Failure is tolerated (headless instance); a partial
         //    veth is removed by `net` itself and the slot stays owned by this instance.
@@ -958,18 +1182,18 @@ impl Inner {
 
     async fn stop(self: Arc<Self>, id: String, force: bool) -> Result<()> {
         let _op = self.lock_op(&id).await;
-        let generation = {
-            let mut registry = lock(&self.registry);
-            let Some(entry) = registry.get_mut(&id) else {
-                bail!("instance `{id}` is not running");
-            };
+        let generation = lock(&self.registry).get_mut(&id).map(|entry| {
             entry.phase = Phase::Stopping;
             entry.generation
+        });
+        let Some(generation) = generation else {
+            return Err(self.absent_error(&id, "cannot stop", true).await);
         };
+        let _phase = self.phase_guard(&id, generation);
 
         match self.reclaim(&id, generation, force).await {
             Ok(()) => {
-                self.remove_entry(&id, generation);
+                self.release_entry(&id, generation);
                 info!(instance = %id, "stopped and cleaned up Android container");
                 Ok(())
             }
@@ -987,16 +1211,22 @@ impl Inner {
         let verb = if frozen { "frozen" } else { "thawed" };
         let process = {
             let registry = lock(&self.registry);
-            let Some(entry) = registry.get(&id) else {
-                bail!("instance `{id}` is not running");
-            };
-            if entry.phase != Phase::Running || !entry.resources.cgroup {
-                bail!(
+            match registry.get(&id) {
+                Some(entry) if entry.phase != Phase::Running || !entry.resources.cgroup => bail!(
                     "instance `{id}` is {} and cannot be {verb}",
                     entry.phase.label()
-                );
+                ),
+                Some(entry) => Some(entry.resources.process),
+                None => None,
             }
-            entry.resources.process
+        };
+        let Some(process) = process else {
+            let action = if frozen {
+                "cannot freeze"
+            } else {
+                "cannot thaw"
+            };
+            return Err(self.absent_error(&id, action, true).await);
         };
         if !process.is_some_and(|p| self.host.is_alive(&p)) {
             bail!("instance `{id}` is not running (Android init has exited)");
@@ -1204,9 +1434,10 @@ impl Inner {
             "Android init exited unexpectedly, releasing container resources"
         );
         self.with_entry(id, generation, |entry| entry.phase = Phase::Stopping);
+        let _phase = self.phase_guard(id, generation);
         match self.reclaim(id, generation, true).await {
             Ok(()) => {
-                self.remove_entry(id, generation);
+                self.release_entry(id, generation);
                 info!(instance = id, "cleaned up after unexpected container exit");
             }
             Err(err) => {
@@ -1238,7 +1469,10 @@ impl Inner {
     async fn status_of(self: &Arc<Self>, id: &str) -> Result<InstanceStatus> {
         let snapshots = self.snapshots(Some(id));
         if snapshots.is_empty() {
-            bail!("instance `{id}` is not active in daemon");
+            return match self.leftover_of(id, false).await? {
+                Some(leftover) => Ok(leftover_status(&leftover)),
+                None => bail!("instance `{id}` is not active in daemon"),
+            };
         }
         let inner = Arc::clone(self);
         tokio::task::spawn_blocking(move || inner.build_statuses(snapshots))
@@ -1316,6 +1550,32 @@ impl Inner {
                 }
             })
             .collect()
+    }
+}
+
+/// Reports a guest left by an earlier daemon run as `Failed`: it exists, but this daemon
+/// cannot control it.
+fn leftover_status(leftover: &Leftover) -> InstanceStatus {
+    let (name, ip_address, adb_port) = match &leftover.record {
+        Some(record) => (
+            record.config.name.clone(),
+            record.config.network.ip_address(),
+            record.config.network.adb_port(),
+        ),
+        None => (leftover.id.clone(), String::new(), 0),
+    };
+    InstanceStatus {
+        id: leftover.id.clone(),
+        name,
+        backend: BackendKind::LinuxContainer,
+        state: InstanceState::Failed,
+        ip_address,
+        adb_port,
+        wayland_socket: None,
+        metrics: InstanceMetrics {
+            pid: leftover.evidence.init,
+            ..InstanceMetrics::default()
+        },
     }
 }
 
@@ -2146,6 +2406,42 @@ mod tests {
         fn cpu_usage_usec(&self, _instance_id: &str) -> u64 {
             5
         }
+
+        fn leftover_evidence(
+            &self,
+            instance_id: &str,
+            instance_runtime_dir: &Path,
+            init: Option<ProcIdentity>,
+        ) -> Evidence {
+            let st = self.st();
+            let alive = |p: &ProcIdentity| {
+                st.procs
+                    .get(&p.pid)
+                    .is_some_and(|f| f.alive && f.start_ticks == p.start_ticks)
+            };
+            let populated = st
+                .procs
+                .values()
+                .any(|p| p.alive && p.instance == instance_id);
+            let mut mounts: Vec<PathBuf> = st
+                .mounts
+                .iter()
+                .filter(|m| m.starts_with(instance_runtime_dir))
+                .cloned()
+                .collect();
+            mounts.sort();
+            Evidence {
+                init: init.filter(|p| alive(p)).map(|p| p.pid),
+                cgroup: (st.cgroups.contains(instance_id) && populated).then(|| {
+                    recovery::CgroupEvidence {
+                        path: PathBuf::from(format!("/fake/cgroup/ferrodroid/{instance_id}")),
+                        confirmed: true,
+                    }
+                }),
+                mounts,
+                unknown: Vec::new(),
+            }
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2199,6 +2495,62 @@ mod tests {
 
     fn fixture(tag: &str) -> Fixture {
         fixture_with(tag, FakeHost::default())
+    }
+
+    impl Fixture {
+        /// Simulates a daemon restart: the old daemon run ends, a new one starts on the same
+        /// host state and directories with an empty registry.
+        fn restart(&mut self) {
+            let paths = FerroPaths::from_root(self.root.join("data"), self.root.join("run"));
+            self.backend = Arc::new(LinuxContainerBackend::with_host(
+                paths,
+                Arc::clone(&self.host) as Arc<dyn ContainerHost>,
+                fast_timing(),
+            ));
+        }
+
+        fn record_path(&self, id: &str) -> PathBuf {
+            self.root.join("run/lifecycle").join(format!("{id}.json"))
+        }
+
+        fn records(&self) -> RecordStore {
+            RecordStore::new(&self.root.join("run"))
+        }
+    }
+
+    /// Stands in for log output whose loss used to panic (tracing reports a failed write
+    /// with `eprintln!`, which panics once stderr is closed too).
+    struct PanickingLogWriter;
+
+    impl io::Write for PanickingLogWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            panic!("log output is gone");
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn panicking_logs() -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(|| PanickingLogWriter)
+                .finish(),
+        )
+    }
+
+    fn assert_leftover_error(result: Result<impl std::fmt::Debug>, action: &str) -> String {
+        let text = err_text(result.unwrap_err());
+        for expected in [
+            action,
+            "earlier ferrodroidd run",
+            "does not adopt or kill unknown processes",
+            "Safe recovery",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in {text}");
+        }
+        text
     }
 
     fn config(id: &str, slot: u16) -> InstanceConfig {
@@ -2731,6 +3083,293 @@ mod tests {
             );
         }
         assert_eq!(fx.host.st().spawns, 0);
+        fx.host.assert_baseline();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Recovery from lost log output and daemon restarts
+    // -----------------------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn closed_log_stream_does_not_break_start_or_stop() {
+        let fx = fixture("closed-log");
+        let _log = tracing::subscriber::set_default(crate::log_subscriber(
+            crate::tests::closed_log_pipe(),
+            tracing_subscriber::EnvFilter::new("trace"),
+        ));
+        let mut cfg = config("logless", 21);
+        cfg.data_template = Some("tpl".into());
+
+        let status = fx.backend.start(&cfg, None).await.unwrap();
+        assert_eq!(status.state, InstanceState::Running);
+        fx.backend.stop("logless", false).await.unwrap();
+        fx.host.assert_baseline();
+
+        // Rollback and exit cleanup log warnings while the stream is closed.
+        fx.host.fail("binderfs");
+        assert!(fx.backend.start(&cfg, None).await.is_err());
+        fx.host.heal();
+        assert!(lock(&fx.backend.inner.registry).is_empty());
+        fx.host.assert_baseline();
+
+        fx.backend.start(&cfg, None).await.unwrap();
+        fx.host.kill_instance("logless");
+        let backend = Arc::clone(&fx.backend);
+        assert!(wait_for(|| lock(&backend.inner.registry).is_empty()).await);
+        fx.host.assert_baseline();
+        assert!(!fx.record_path("logless").exists());
+    }
+
+    #[tokio::test]
+    async fn interrupted_start_or_stop_never_stays_transitional() {
+        let fx = fixture("log-panic");
+        fx.host.fail("binderfs");
+        {
+            let _log = panicking_logs();
+            let err = fx.backend.start(&config("fragile", 22), None).await;
+            assert!(err_text(err.unwrap_err()).contains("lifecycle task failed"));
+        }
+        // The panic hit the rollback: the instance is Failed and keeps its rootfs mount.
+        assert_eq!(
+            fx.backend.status("fragile").await.unwrap().state,
+            InstanceState::Failed
+        );
+        assert_eq!(fx.host.st().mounts.len(), 1);
+        let blocked = fx.backend.start(&config("fragile", 22), None).await;
+        assert!(err_text(blocked.unwrap_err()).contains("run stop to retry"));
+        fx.host.heal();
+        fx.backend.stop("fragile", false).await.unwrap();
+        fx.host.assert_baseline();
+
+        // A stop interrupted after it began must not stay Stopping either.
+        fx.backend
+            .start(&config("fragile", 22), None)
+            .await
+            .unwrap();
+        fx.host.fail("freeze");
+        {
+            let _log = panicking_logs();
+            assert!(fx.backend.stop("fragile", false).await.is_err());
+        }
+        assert_eq!(
+            fx.backend.status("fragile").await.unwrap().state,
+            InstanceState::Failed
+        );
+        assert_eq!(fx.host.alive_count(), 1, "stop retried later, not skipped");
+        fx.host.heal();
+        fx.backend.stop("fragile", false).await.unwrap();
+        fx.host.assert_baseline();
+        assert!(!fx.record_path("fragile").exists());
+    }
+
+    #[tokio::test]
+    async fn ownership_record_follows_the_entry() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture("record");
+        let status = fx.backend.start(&config("owned", 23), None).await.unwrap();
+        let record = fx.records().load("owned").unwrap().unwrap();
+        assert_eq!(record.daemon, fx.backend.inner.token);
+        assert_eq!(record.config.network.slot, 23);
+        assert_eq!(record.init.map(|p| p.pid), status.metrics.pid);
+
+        // An unconfirmed release keeps the record with the entry.
+        fx.host.fail("unmount_rootfs");
+        assert!(fx.backend.stop("owned", false).await.is_err());
+        assert!(fx.record_path("owned").exists());
+        fx.host.heal();
+        fx.backend.stop("owned", false).await.unwrap();
+        assert!(!fx.record_path("owned").exists());
+
+        // A rolled back start leaves no record.
+        fx.host.fail("spawn");
+        assert!(fx.backend.start(&config("owned", 23), None).await.is_err());
+        fx.host.heal();
+        assert!(!fx.record_path("owned").exists());
+
+        // Without a record a restarted daemon could not see the guest: refuse to start.
+        if nix::unistd::geteuid().is_root() {
+            return; // Root ignores the directory permissions this check relies on.
+        }
+        let dir = fx.root.join("run/lifecycle");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let err = fx
+            .backend
+            .start(&config("owned", 23), None)
+            .await
+            .unwrap_err();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let text = err_text(err);
+        assert!(text.contains("cannot record ownership"), "{text}");
+        assert!(
+            text.contains("all acquired resources were released"),
+            "{text}"
+        );
+        assert!(lock(&fx.backend.inner.registry).is_empty());
+        assert_eq!(fx.host.st().spawns, 1, "nothing spawned without a record");
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn restart_with_live_guest_blocks_conflicting_operations() {
+        let mut fx = fixture("restart-live");
+        let mut cfg = config("survivor", 3);
+        cfg.data_template = Some("tpl".into());
+        let before = fx.backend.start(&cfg, None).await.unwrap();
+        fx.restart();
+
+        let listed = fx.backend.list_statuses().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "survivor");
+        assert_eq!(listed[0].state, InstanceState::Failed);
+        assert_eq!(listed[0].ip_address, "10.177.0.5");
+        assert_eq!(listed[0].metrics.pid, before.metrics.pid);
+        assert_eq!(
+            fx.backend.status("survivor").await.unwrap().state,
+            InstanceState::Failed
+        );
+
+        let backend = &fx.backend;
+        assert_leftover_error(
+            backend.start(&cfg, None).await,
+            "cannot start: instance `survivor`",
+        );
+        let text = assert_leftover_error(backend.stop("survivor", false).await, "cannot stop");
+        assert!(
+            text.contains("network slot 3 (IP 10.177.0.5) reserved"),
+            "{text}"
+        );
+        assert!(text.contains("sudo umount"), "{text}");
+        assert_leftover_error(backend.stop("survivor", true).await, "cannot stop");
+        assert_leftover_error(backend.freeze("survivor").await, "cannot freeze");
+        assert_leftover_error(backend.thaw("survivor").await, "cannot thaw");
+        assert_leftover_error(
+            backend
+                .exec_in_instance("survivor", &["true".to_string()])
+                .await,
+            "cannot run a command",
+        );
+        assert_leftover_error(
+            backend.start(&config("other", 3), None).await,
+            "cannot start instance `other` on network slot 3",
+        );
+        {
+            let st = fx.host.st();
+            assert!(st.signals.is_empty(), "never signal an unowned guest");
+            assert!(st.frozen.is_empty());
+            assert_eq!(st.spawns, 1);
+            assert_eq!(st.mounts.len(), 3);
+            assert!(st.cgroups.contains("survivor"));
+            assert!(st.networks.contains(&3));
+        }
+        assert_eq!(fx.host.alive_count(), 1);
+        assert!(fx.record_path("survivor").exists());
+
+        // Guests on other slots are unaffected.
+        fx.backend.start(&config("fresh", 4), None).await.unwrap();
+        fx.backend.stop("fresh", false).await.unwrap();
+
+        // Recovery step by step as the message describes: the processes go first ...
+        fx.host.kill_instance("survivor");
+        let text = assert_leftover_error(fx.backend.stop("survivor", false).await, "cannot stop");
+        assert!(text.contains("is still mounted"), "{text}");
+        assert!(!text.contains("still running"), "{text}");
+        // ... then the mounts. The kernel removes the veth with the network namespace.
+        {
+            let mut st = fx.host.st();
+            st.mounts.clear();
+            st.cgroups.remove("survivor");
+            st.networks.remove(&3);
+        }
+        assert!(fx.backend.list_statuses().await.unwrap().is_empty());
+        assert!(fx.record_path("survivor").exists(), "listing never prunes");
+        fx.backend.start(&cfg, None).await.unwrap();
+        let record = fx.records().load("survivor").unwrap().unwrap();
+        assert_eq!(record.daemon, fx.backend.inner.token);
+        fx.backend.stop("survivor", false).await.unwrap();
+        fx.host.assert_baseline();
+        assert!(!fx.record_path("survivor").exists());
+    }
+
+    #[tokio::test]
+    async fn restart_after_guest_exit_drops_stale_record() {
+        let mut fx = fixture("restart-stale");
+        fx.backend.start(&config("gone", 6), None).await.unwrap();
+        fx.restart();
+        // The guest died while no daemon was running; the kernel released its namespaces.
+        fx.host.kill_instance("gone");
+        {
+            let mut st = fx.host.st();
+            st.mounts.clear();
+            st.cgroups.clear();
+            st.networks.clear();
+        }
+        assert!(fx.backend.list_statuses().await.unwrap().is_empty());
+        let err = fx.backend.status("gone").await.unwrap_err();
+        assert!(err_text(err).contains("not active"));
+        let err = fx.backend.stop("gone", false).await.unwrap_err();
+        assert_eq!(err_text(err), "instance `gone` is not running");
+        assert!(!fx.record_path("gone").exists(), "stale record dropped");
+        fx.backend.start(&config("gone", 6), None).await.unwrap();
+        fx.backend.stop("gone", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn unreadable_record_blocks_starts_until_removed() {
+        let fx = fixture("corrupt");
+        std::fs::create_dir_all(fx.root.join("run/lifecycle")).unwrap();
+        std::fs::write(fx.record_path("mystery"), b"{").unwrap();
+
+        let text = assert_leftover_error(
+            fx.backend.start(&config("other", 8), None).await,
+            "network slot conflict cannot be ruled out",
+        );
+        assert!(text.contains("ownership record is unusable"), "{text}");
+        assert!(text.contains("delete `"), "{text}");
+        assert_leftover_error(fx.backend.stop("mystery", true).await, "cannot stop");
+        let listed = fx.backend.list_statuses().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].state, InstanceState::Failed);
+        assert!(
+            fx.record_path("mystery").exists(),
+            "never removed automatically"
+        );
+        assert_eq!(fx.host.st().spawns, 0);
+
+        std::fs::remove_file(fx.record_path("mystery")).unwrap();
+        fx.backend.start(&config("other", 8), None).await.unwrap();
+        fx.backend.stop("other", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn leftover_mounts_without_record_block_only_their_instance() {
+        let fx = fixture("no-record");
+        let mount = fx.root.join("run/instances/legacy/rootfs");
+        fx.host.st().mounts.insert(mount.clone());
+
+        assert_leftover_error(
+            fx.backend.start(&config("legacy", 9), None).await,
+            "cannot start: instance `legacy`",
+        );
+        let text = assert_leftover_error(fx.backend.stop("legacy", false).await, "cannot stop");
+        assert!(
+            text.contains(&format!("sudo umount {}", mount.display())),
+            "{text}"
+        );
+        assert_eq!(fx.host.st().spawns, 0);
+        assert!(fx.backend.list_statuses().await.unwrap().is_empty());
+        let err = fx.backend.stop("nobody", false).await.unwrap_err();
+        assert_eq!(err_text(err), "instance `nobody` is not running");
+
+        fx.backend
+            .start(&config("neighbour", 9), None)
+            .await
+            .unwrap();
+        fx.backend.stop("neighbour", false).await.unwrap();
+        fx.host.st().mounts.remove(&mount);
+        fx.backend.start(&config("legacy", 9), None).await.unwrap();
+        fx.backend.stop("legacy", false).await.unwrap();
         fx.host.assert_baseline();
     }
 
