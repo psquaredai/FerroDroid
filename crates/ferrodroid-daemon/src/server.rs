@@ -502,12 +502,15 @@ mod tests {
         let msg = error_text(roundtrip(&mut stream, &line(&stop)).await);
         for expected in [
             "cannot stop: instance `recovery-fixture-guest`",
-            "does not adopt or kill unknown processes",
-            "network slot 7",
-            &format!("sudo kill -KILL {}", me.pid),
+            "cannot prove it owns it",
+            "its Android init is still running",
+            "network slot 7 stays reserved",
+            "reboot the computer",
         ] {
             assert!(msg.contains(expected), "missing {expected:?} in {msg}");
         }
+        assert!(!msg.contains(&me.pid.to_string()), "no stale PIDs: {msg}");
+        assert!(!msg.contains("sudo"), "no commands: {msg}");
 
         let exec = DaemonRequest::Exec {
             instance_id: id.into(),

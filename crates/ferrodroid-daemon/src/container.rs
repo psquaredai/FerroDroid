@@ -62,7 +62,7 @@ impl ProcIdentity {
 
 /// Returns `(state, starttime)` from a `/proc/<pid>/stat` line. The command name may contain
 /// spaces and parentheses, so parsing starts after the last `)`.
-fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
+pub(crate) fn parse_proc_stat(stat: &str) -> Option<(char, u64)> {
     let rest = &stat[stat.rfind(')')? + 1..];
     let mut fields = rest.split_whitespace();
     let state = fields.next()?.chars().next()?;
@@ -638,12 +638,23 @@ impl LinuxContainerBackend {
 
     /// Logs every guest an earlier daemon run left behind. They stay untouched.
     pub fn report_leftovers(&self) {
-        for leftover in self.inner.scan_leftovers() {
-            warn!(
-                instance = %leftover.id,
+        match self.inner.scan_leftovers() {
+            Ok(leftovers) => {
+                for leftover in leftovers {
+                    warn!(
+                        instance = %leftover.id,
+                        "{}",
+                        leftover.blocked_message("guest from an earlier daemon run found")
+                    );
+                }
+            }
+            Err(reason) => warn!(
                 "{}",
-                leftover.blocked_message("guest from an earlier daemon run found")
-            );
+                recovery::scan_blocked_message(
+                    "starting and listing instances are blocked",
+                    &reason
+                )
+            ),
         }
     }
 
@@ -764,17 +775,24 @@ impl EmulatorBackend for LinuxContainerBackend {
         let snapshots = self.inner.snapshots(None);
         let inner = Arc::clone(&self.inner);
         tokio::task::spawn_blocking(move || {
+            // Fail closed: a list that might miss a guest would invite conflicting starts.
+            let leftovers = inner.scan_leftovers().map_err(|reason| {
+                anyhow!(recovery::scan_blocked_message(
+                    "cannot list instances",
+                    &reason
+                ))
+            })?;
             let mut statuses = inner.build_statuses(snapshots);
-            for leftover in inner.scan_leftovers() {
+            for leftover in leftovers {
                 if statuses.iter().all(|status| status.id != leftover.id) {
                     statuses.push(leftover_status(&leftover));
                 }
             }
             statuses.sort_by(|a, b| a.id.cmp(&b.id));
-            statuses
+            Ok(statuses)
         })
         .await
-        .map_err(|err| anyhow!("status sampling failed: {err}"))
+        .map_err(|err| anyhow!("status sampling failed: {err}"))?
     }
 }
 
@@ -873,16 +891,12 @@ impl Inner {
         if record.as_ref().is_some_and(|r| r.daemon == self.token) {
             return None;
         }
-        let has_record = record.is_some() || record_error.is_some();
-        let mut evidence = self.host.leftover_evidence(
+        // Anything not confirmed absent counts, with or without a record.
+        let evidence = self.host.leftover_evidence(
             id,
             &self.instance_runtime_dir(id),
             record.as_ref().and_then(|r| r.init),
         );
-        if !has_record {
-            // Without a record nothing suggests a guest; only what is really there counts.
-            evidence.unknown.clear();
-        }
         if evidence.is_empty() && record_error.is_none() {
             if record.is_some() && prune {
                 match self.records.remove(id) {
@@ -900,19 +914,20 @@ impl Inner {
         Some(Leftover {
             id: id.to_string(),
             record,
-            record_path: self.records.path(id),
             record_error,
             evidence,
         })
     }
 
-    /// Leftovers of every instance recorded by an earlier daemon run. Blocking I/O.
-    fn scan_leftovers(&self) -> Vec<Leftover> {
-        self.records
-            .ids()
+    /// Leftovers of every instance recorded by an earlier daemon run. Fails if the records
+    /// cannot all be enumerated. Blocking I/O.
+    fn scan_leftovers(&self) -> Result<Vec<Leftover>, String> {
+        Ok(self
+            .records
+            .ids()?
             .iter()
             .filter_map(|id| self.find_leftover(id, false))
-            .collect()
+            .collect())
     }
 
     async fn leftover_of(self: &Arc<Self>, id: &str, prune: bool) -> Result<Option<Leftover>> {
@@ -934,11 +949,14 @@ impl Inner {
 
     /// Refuses a start that could collide with a guest left by an earlier daemon run.
     fn check_leftovers(&self, config: &InstanceConfig) -> Result<()> {
+        let leftovers = self
+            .scan_leftovers()
+            .map_err(|reason| anyhow!(recovery::scan_blocked_message("cannot start", &reason)))?;
         if let Some(leftover) = self.find_leftover(&config.id, true) {
             bail!(leftover.blocked_message("cannot start"));
         }
         let key = slot_key(config.network.slot);
-        for leftover in self.scan_leftovers() {
+        for leftover in leftovers {
             if leftover.id == config.id {
                 continue;
             }
@@ -2150,6 +2168,8 @@ mod tests {
         ignore_kill: bool,
         pss_kb: HashMap<String, u64>,
         pss_scans: usize,
+        /// Instances whose host state cannot be read.
+        unreadable: HashSet<String>,
     }
 
     #[derive(Default)]
@@ -2450,11 +2470,14 @@ mod tests {
                 cgroup: (st.cgroups.contains(instance_id) && populated).then(|| {
                     recovery::CgroupEvidence {
                         path: PathBuf::from(format!("/fake/cgroup/ferrodroid/{instance_id}")),
-                        confirmed: true,
                     }
                 }),
                 mounts,
-                unknown: Vec::new(),
+                unknown: if st.unreadable.contains(instance_id) {
+                    vec!["its mounts cannot be checked".into()]
+                } else {
+                    Vec::new()
+                },
             }
         }
     }
@@ -2550,6 +2573,31 @@ mod tests {
         fn records(&self) -> RecordStore {
             RecordStore::new(&self.root.join("run"))
         }
+
+        /// Creates the record directory as the daemon would: private to its user.
+        fn private_record_dir(&self) {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(self.root.join("run/lifecycle"))
+                .unwrap();
+        }
+
+        /// Plants a record file with exactly these bytes.
+        fn plant_record(&self, id: &str, raw: &[u8]) {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            self.private_record_dir();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(self.record_path(id))
+                .unwrap()
+                .write_all(raw)
+                .unwrap();
+        }
     }
 
     /// Stands in for log output whose loss used to panic (tracing reports a failed write
@@ -2574,16 +2622,25 @@ mod tests {
         )
     }
 
-    fn assert_leftover_error(result: Result<impl std::fmt::Debug>, action: &str) -> String {
+    /// Refusals carry brief, safe advice: no commands, paths or forced cleanup.
+    fn assert_safe_advice(result: Result<impl std::fmt::Debug>, action: &str) -> String {
         let text = err_text(result.unwrap_err());
         for expected in [
             action,
-            "earlier ferrodroidd run",
-            "does not adopt or kill unknown processes",
-            "Safe recovery",
+            "reboot the computer",
+            "keep the instance data as it is",
         ] {
             assert!(text.contains(expected), "missing {expected:?} in {text}");
         }
+        for forbidden in ["sudo", "kill", "umount", "/run/", "/sys/", "/tmp/"] {
+            assert!(!text.contains(forbidden), "unsafe {forbidden:?} in {text}");
+        }
+        text
+    }
+
+    fn assert_leftover_error(result: Result<impl std::fmt::Debug>, action: &str) -> String {
+        let text = assert_safe_advice(result, action);
+        assert!(text.contains("earlier ferrodroidd run"), "{text}");
         text
     }
 
@@ -3314,11 +3371,13 @@ mod tests {
             "cannot start: instance `survivor`",
         );
         let text = assert_leftover_error(backend.stop("survivor", false).await, "cannot stop");
+        assert!(text.contains("network slot 3 stays reserved"), "{text}");
         assert!(
-            text.contains("network slot 3 (IP 10.177.0.5) reserved"),
+            text.contains("3 of its file systems are still mounted"),
             "{text}"
         );
-        assert!(text.contains("sudo umount"), "{text}");
+        assert!(text.contains("its Android init is still running"), "{text}");
+        assert!(!text.contains("sudo"), "{text}");
         assert_leftover_error(backend.stop("survivor", true).await, "cannot stop");
         assert_leftover_error(backend.freeze("survivor").await, "cannot freeze");
         assert_leftover_error(backend.thaw("survivor").await, "cannot thaw");
@@ -3351,8 +3410,8 @@ mod tests {
         // Recovery step by step as the message describes: the processes go first ...
         fx.host.kill_instance("survivor");
         let text = assert_leftover_error(fx.backend.stop("survivor", false).await, "cannot stop");
-        assert!(text.contains("is still mounted"), "{text}");
-        assert!(!text.contains("still running"), "{text}");
+        assert!(text.contains("still mounted"), "{text}");
+        assert!(!text.contains("init is still running"), "{text}");
         // ... then the mounts. The kernel removes the veth with the network namespace.
         {
             let mut st = fx.host.st();
@@ -3397,15 +3456,14 @@ mod tests {
     #[tokio::test]
     async fn unreadable_record_blocks_starts_until_removed() {
         let fx = fixture("corrupt");
-        std::fs::create_dir_all(fx.root.join("run/lifecycle")).unwrap();
-        std::fs::write(fx.record_path("mystery"), b"{").unwrap();
+        fx.plant_record("mystery", b"{");
 
         let text = assert_leftover_error(
             fx.backend.start(&config("other", 8), None).await,
             "network slot conflict cannot be ruled out",
         );
-        assert!(text.contains("ownership record is unusable"), "{text}");
-        assert!(text.contains("delete `"), "{text}");
+        assert!(text.contains("ownership record cannot be used"), "{text}");
+        assert!(!text.contains("delete"), "{text}");
         assert_leftover_error(fx.backend.stop("mystery", true).await, "cannot stop");
         let listed = fx.backend.list_statuses().await.unwrap();
         assert_eq!(listed.len(), 1);
@@ -3434,9 +3492,10 @@ mod tests {
         );
         let text = assert_leftover_error(fx.backend.stop("legacy", false).await, "cannot stop");
         assert!(
-            text.contains(&format!("sudo umount {}", mount.display())),
+            text.contains("1 of its file systems is still mounted"),
             "{text}"
         );
+        assert!(!text.contains(mount.to_str().unwrap()), "{text}");
         assert_eq!(fx.host.st().spawns, 0);
         assert!(fx.backend.list_statuses().await.unwrap().is_empty());
         let err = fx.backend.stop("nobody", false).await.unwrap_err();
@@ -3451,6 +3510,102 @@ mod tests {
         fx.backend.start(&config("legacy", 9), None).await.unwrap();
         fx.backend.stop("legacy", false).await.unwrap();
         fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn unverifiable_records_block_starts_and_listing() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = fixture("scan-closed");
+        fx.backend.start(&config("owned", 10), None).await.unwrap();
+        let dir = fx.root.join("run/lifecycle");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = assert_safe_advice(fx.backend.list_statuses().await, "cannot list instances");
+        assert!(err.contains("open to other users"), "{err}");
+        let err = assert_safe_advice(
+            fx.backend.start(&config("other", 11), None).await,
+            "cannot start: the guest ownership records",
+        );
+        assert!(err.contains("cannot be ruled out"), "{err}");
+        // An instance without an entry cannot be proven absent either.
+        assert_leftover_error(fx.backend.stop("nobody", false).await, "cannot stop");
+        assert_eq!(fx.host.st().spawns, 1);
+        // Owned instances stay controllable.
+        fx.backend.stop("owned", false).await.unwrap();
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(dir.join("stray.txt"), b"").unwrap();
+        let err = assert_safe_advice(fx.backend.list_statuses().await, "cannot list instances");
+        assert!(err.contains("unexpected entry"), "{err}");
+        assert_safe_advice(
+            fx.backend.start(&config("other", 11), None).await,
+            "cannot start",
+        );
+        std::fs::remove_file(dir.join("stray.txt")).unwrap();
+        assert!(fx.backend.list_statuses().await.unwrap().is_empty());
+        fx.backend.start(&config("other", 11), None).await.unwrap();
+        fx.backend.stop("other", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn unreadable_host_state_never_counts_as_absent() {
+        let mut fx = fixture("unreadable-state");
+        fx.backend.start(&config("hazy", 12), None).await.unwrap();
+        fx.restart();
+        // The guest is gone, but its host state cannot be read.
+        fx.host.kill_instance("hazy");
+        {
+            let mut st = fx.host.st();
+            st.mounts.clear();
+            st.cgroups.clear();
+            st.networks.clear();
+            st.unreadable.insert("hazy".into());
+            st.unreadable.insert("legacy".into());
+        }
+        let text = assert_leftover_error(fx.backend.stop("hazy", false).await, "cannot stop");
+        assert!(text.contains("its mounts cannot be checked"), "{text}");
+        assert!(
+            fx.record_path("hazy").exists(),
+            "never pruned on unknown state"
+        );
+        assert_leftover_error(
+            fx.backend.start(&config("next", 12), None).await,
+            "cannot start instance `next` on network slot 12",
+        );
+        // Without a record, unreadable state still blocks that instance.
+        assert_leftover_error(
+            fx.backend.start(&config("legacy", 13), None).await,
+            "cannot start: instance `legacy`",
+        );
+        assert_eq!(fx.host.st().spawns, 1);
+
+        fx.host.st().unreadable.clear();
+        let err = fx.backend.stop("hazy", false).await.unwrap_err();
+        assert_eq!(err_text(err), "instance `hazy` is not running");
+        assert!(!fx.record_path("hazy").exists());
+        fx.backend.start(&config("legacy", 13), None).await.unwrap();
+        fx.backend.stop("legacy", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn invalid_record_slot_is_never_used() {
+        let fx = fixture("bad-slot");
+        let mut record = OwnershipRecord::new("earlier-run", &config("odd", 14), None);
+        record.config.network.slot = 0;
+        fx.plant_record("odd", &serde_json::to_vec(&record).unwrap());
+        let text = assert_leftover_error(
+            fx.backend.start(&config("other", 14), None).await,
+            "network slot conflict cannot be ruled out",
+        );
+        assert!(text.contains("invalid network slot"), "{text}");
+        let listed = fx.backend.list_statuses().await.unwrap();
+        assert_eq!(
+            listed[0].ip_address, "",
+            "an invalid slot is never reported"
+        );
+        assert!(fx.record_path("odd").exists());
     }
 
     // -----------------------------------------------------------------------------------------
