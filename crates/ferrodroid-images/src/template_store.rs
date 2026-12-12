@@ -1,5 +1,6 @@
 use crate::instance_store::{
-    InstanceStore, StagingDir, copy_tree_reflink, sanitize_name, unique_suffix, validate_id,
+    InstanceStore, StagingDir, copy_tree_reflink, crashpoint, lock_dir, sanitize_name, sync_dir,
+    sync_filesystem, unique_suffix, validate_id, write_file_atomic,
 };
 use anyhow::{Context, Result, bail};
 use ferrodroid_core::FerroPaths;
@@ -10,6 +11,21 @@ use std::path::{Path, PathBuf};
 
 /// Maximum length of an Android package name accepted by `rebase_instance`.
 const MAX_PACKAGE_LEN: usize = 255;
+
+/// Hidden directories in an instance directory that hold paths a rebase already committed to
+/// deleting. Only shadowed copies and caches are ever moved there.
+const REBASE_TRASH_PREFIX: &str = ".rebase-trash-";
+
+/// Hidden name of a previous template version that was moved aside while it is replaced.
+fn backup_prefix(id: &str) -> String {
+    format!(".{id}.old-")
+}
+
+/// Hidden name of a previous template version that a newer or deleted template superseded.
+/// Retired versions are kept on disk for the user but are never restored automatically.
+fn retired_name(id: &str) -> String {
+    format!(".{id}.retired-{}", unique_suffix())
+}
 
 /// Metadata describing a reusable Read-Only `/data` Game-Template (e.g. "epic7-base").
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,7 +87,17 @@ impl TemplateManifest {
         Self::read_checked(&parent.join("template.toml"), id)
     }
 
+    /// Reads a manifest that must be a regular file, never a symlink.
     fn read_checked(path: &Path, id: &str) -> Result<Self> {
+        let meta = path
+            .symlink_metadata()
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        if !meta.is_file() {
+            bail!(
+                "template manifest {} is not a regular file; refusing to follow it",
+                path.display()
+            );
+        }
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let manifest: TemplateManifest = toml::from_str(&raw)
@@ -125,6 +151,12 @@ impl TemplateStore {
         if !dir.exists() {
             return Ok(Vec::new());
         }
+        // Restore templates whose update was interrupted. Listing must still work for users
+        // who cannot write the templates directory, so failures are only logged.
+        match self.lock() {
+            Ok(_lock) => self.recover_all_locked(),
+            Err(err) => tracing::warn!("cannot check templates for interrupted updates: {err:#}"),
+        }
         let mut out = Vec::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
@@ -139,18 +171,19 @@ impl TemplateStore {
                 continue;
             }
             let manifest_path = entry.path().join("template.toml");
-            if manifest_path.exists() {
-                let raw = fs::read_to_string(&manifest_path)?;
-                match toml::from_str::<TemplateManifest>(&raw) {
-                    Ok(m) if m.name == dir_name => out.push(m),
-                    Ok(m) => tracing::warn!(
-                        "ignoring {}: stored name `{}` does not match its directory",
-                        manifest_path.display(),
-                        m.name
-                    ),
-                    Err(err) => {
-                        tracing::warn!("ignoring invalid {}: {err}", manifest_path.display())
+            if manifest_path.symlink_metadata().is_ok() {
+                let base = entry.path().join("data-base");
+                match TemplateManifest::read_checked(&manifest_path, &dir_name) {
+                    // A linked data-base is never used; a missing one stays listed so the
+                    // broken template can still be found and deleted.
+                    Ok(_) if base.symlink_metadata().is_ok_and(|m| !m.is_dir()) => {
+                        tracing::warn!(
+                            "ignoring template `{dir_name}`: {} is not a real directory",
+                            base.display()
+                        )
                     }
+                    Ok(m) => out.push(m),
+                    Err(err) => tracing::warn!("ignoring template `{dir_name}`: {err:#}"),
                 }
             }
         }
@@ -158,13 +191,70 @@ impl TemplateStore {
         Ok(out)
     }
 
+    /// Returns the manifest of a usable template: a real directory with a regular manifest
+    /// and a real `data-base` directory. An interrupted update is restored first.
     pub fn get(&self, name: &str) -> Result<TemplateManifest> {
         let id = sanitize_name(name)?;
-        let path = self.paths.template_manifest_path(&id);
-        if !path.exists() {
-            bail!("game template `{id}` does not exist");
+        let _lock = self.lock()?;
+        self.recover_locked(&id)?;
+        self.validated_layout(&id)
+    }
+
+    /// Runs `action` with the template's `data-base` directory while holding the template
+    /// lock, so no capture, recovery, deletion or rebase can publish, move or remove the
+    /// template until `action` returns.
+    ///
+    /// Before `action` runs, an interrupted update is restored and the layout is validated:
+    /// the template directory and `data-base` must be real directories and `template.toml` a
+    /// regular file naming this template. The path handed to `action` is always the
+    /// canonical layout path below the templates directory; the `data_base` stored in the
+    /// manifest is never trusted.
+    ///
+    /// `action` must not call other `TemplateStore` methods: the lock is not reentrant and
+    /// such a call would wait forever.
+    pub fn with_data_base<T>(
+        &self,
+        id: &str,
+        action: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
+        let id = sanitize_name(id)?;
+        let _lock = self.lock()?;
+        self.recover_locked(&id)?;
+        self.validated_layout(&id)?;
+        action(&self.paths.template_data_base(&id))
+    }
+
+    /// Requires the template lock.
+    fn validated_layout(&self, id: &str) -> Result<TemplateManifest> {
+        let dir = self.paths.template_dir(id);
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!(
+                "template path {} is not a real directory; refusing to use it",
+                dir.display()
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                bail!("game template `{id}` does not exist")
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", dir.display()));
+            }
         }
-        TemplateManifest::read_checked(&path, &id)
+        let manifest = TemplateManifest::read_checked(&self.paths.template_manifest_path(id), id)?;
+        let base = self.paths.template_data_base(id);
+        match base.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => Ok(manifest),
+            Ok(_) => bail!(
+                "data-base of template `{id}` at {} is not a real directory; refusing to use it",
+                base.display()
+            ),
+            Err(err) => Err(err).with_context(|| {
+                format!(
+                    "template `{id}` has no usable data-base directory at {}",
+                    base.display()
+                )
+            }),
+        }
     }
 
     /// Captures a stopped instance's `/data` directory into a reusable Read-Only Game-Template.
@@ -180,9 +270,14 @@ impl TemplateStore {
     /// just its delta in `data-upper`, and merged capture is not supported yet.
     ///
     /// The template is assembled in a hidden staging directory on the templates filesystem
-    /// and only published after the copy and identity sanitization succeeded. With
-    /// `overwrite`, the previous template is moved aside and restored if publishing fails, so
-    /// a failed capture never loses the existing template.
+    /// and only published after the copy and identity sanitization succeeded and the copy was
+    /// flushed to disk. With `overwrite`, the previous template is moved aside and restored if
+    /// publishing fails, so a failed capture never loses the existing template. If the
+    /// process dies between moving the old version aside and publishing the new one, the next
+    /// [`TemplateStore::get`], [`TemplateStore::list`] or capture restores the old version.
+    ///
+    /// `sanitize_identity` is the default. Passing `false` is the explicit opt-in that keeps
+    /// the source's accounts in the template, so every guest without its own copy sees them.
     pub fn capture_from_instance(
         &self,
         template_name: &str,
@@ -206,6 +301,12 @@ impl TemplateStore {
         }
 
         let tpl_dir = self.paths.template_dir(&tpl_id);
+        {
+            // An interrupted earlier update must not look like a missing template, or this
+            // capture would publish next to the orphaned previous version.
+            let _lock = self.lock()?;
+            self.recover_locked(&tpl_id)?;
+        }
         let replace_existing = match tpl_dir.symlink_metadata() {
             Ok(_) if !overwrite => {
                 bail!("template `{tpl_id}` already exists (pass --overwrite to update it)");
@@ -256,23 +357,249 @@ impl TemplateStore {
             &self.paths.template_manifest_path(&tpl_id),
             staging.path(),
         )?;
-        fs::write(&staged_manifest, raw)
-            .with_context(|| format!("failed to write {}", staged_manifest.display()))?;
+        write_file_atomic(&staged_manifest, raw.as_bytes())?;
+        sync_filesystem(staging.path()).with_context(|| {
+            format!("capturing template `{tpl_id}` failed; nothing was published")
+        })?;
+        if crashpoint("capture-staged") {
+            std::mem::forget(staging);
+            bail!("injected crash after staging template `{tpl_id}`");
+        }
 
+        let _lock = self.lock()?;
         if replace_existing {
-            let backup = self
-                .paths
-                .templates_dir()
-                .join(format!(".{tpl_id}.old-{}", unique_suffix()));
+            match tpl_dir.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => {}
+                _ => bail!(
+                    "template {} changed during the capture; nothing was published",
+                    tpl_dir.display()
+                ),
+            }
+            let backup = self.paths.templates_dir().join(format!(
+                "{}{}",
+                backup_prefix(&tpl_id),
+                unique_suffix()
+            ));
             replace_dir(staging, &tpl_dir, &backup)?;
         } else {
             staging.publish(&tpl_dir)?;
+            sync_dir(&self.paths.templates_dir());
         }
         Ok(manifest)
     }
 
+    /// Restores template `name` if an update was interrupted after the previous version was
+    /// moved aside and before the new version was published. Returns whether it restored
+    /// anything. Nothing is deleted: when several complete previous versions exist, or one
+    /// cannot be read, the choice is left to the user. If the template is present, versions
+    /// left behind by an earlier update are retired so they can never be restored.
+    pub fn recover_interrupted(&self, name: &str) -> Result<bool> {
+        let id = sanitize_name(name)?;
+        let _lock = self.lock()?;
+        self.recover_locked(&id)
+    }
+
+    /// Serializes publication, replacement, recovery, deletion and rebases of templates
+    /// across threads and processes.
+    fn lock(&self) -> Result<fs::File> {
+        lock_dir(&self.paths.templates_dir())
+    }
+
+    /// Requires the template lock.
+    fn recover_locked(&self, id: &str) -> Result<bool> {
+        let target = self.paths.template_dir(id);
+        match target.symlink_metadata() {
+            Ok(_) => {
+                // A moved-aside version next to a valid template was superseded by it (a
+                // crash after publishing the new version). Retire it so that deleting the
+                // live template later can never resurrect it.
+                if self.validated_layout(id).is_ok()
+                    && let Err(err) = self.retire_backups(id)
+                {
+                    tracing::warn!("{err:#}");
+                }
+                return Ok(false);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", target.display()));
+            }
+        }
+        let candidates = self.complete_backups(id)?;
+        match candidates.as_slice() {
+            [] => Ok(false),
+            [only] => {
+                fs::rename(only, &target).with_context(|| {
+                    format!(
+                        "template `{id}` is missing after an interrupted update; restoring {} failed",
+                        only.display()
+                    )
+                })?;
+                sync_dir(&self.paths.templates_dir());
+                tracing::warn!(
+                    "restored template `{id}` from {} after an interrupted update",
+                    only.display()
+                );
+                Ok(true)
+            }
+            many => bail!(
+                "template `{id}` is missing after an interrupted update and {} previous versions \
+                 exist ({}); rename the one to keep to {}. Nothing was changed.",
+                many.len(),
+                many.iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                target.display()
+            ),
+        }
+    }
+
+    /// Requires the template lock. Recovers every template that has a moved-aside version
+    /// but no live directory, and retires superseded versions next to a valid template.
+    /// Failures are logged; nothing is deleted.
+    fn recover_all_locked(&self) {
+        let dir = self.paths.templates_dir();
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return;
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter_map(|n| {
+                let (id, _) = n.strip_prefix('.')?.split_once(".old-")?;
+                validate_id(id).ok().map(|()| id.to_string())
+            })
+            .collect();
+        ids.sort();
+        ids.dedup();
+        for id in ids {
+            if let Err(err) = self.recover_locked(&id) {
+                tracing::warn!("{err:#}");
+            }
+        }
+    }
+
+    /// Requires the template lock. Every moved-aside version of `id`, complete or not.
+    /// Symlinks are never returned.
+    fn backups(&self, id: &str) -> Result<Vec<PathBuf>> {
+        let dir = self.paths.templates_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to read {}", dir.display()));
+            }
+        };
+        let prefix = backup_prefix(id);
+        let mut out = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(|| format!("failed to read {}", dir.display()))?;
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("failed to inspect {}", entry.path().display()))?;
+            if file_type.is_dir() {
+                out.push(entry.path());
+            } else {
+                tracing::warn!(
+                    "ignoring {}: a previous template version must be a real directory",
+                    entry.path().display()
+                );
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Requires the template lock. Renames every moved-aside version of `id` to a retired
+    /// name. The data stays on disk for the user, but recovery never restores it.
+    fn retire_backups(&self, id: &str) -> Result<()> {
+        let dir = self.paths.templates_dir();
+        let mut retired = false;
+        for backup in self.backups(id)? {
+            let to = dir.join(retired_name(id));
+            fs::rename(&backup, &to).with_context(|| {
+                format!(
+                    "failed to retire the previous version {} of template `{id}`",
+                    backup.display()
+                )
+            })?;
+            tracing::warn!(
+                "retired superseded version of template `{id}` to {}; remove it when no longer needed",
+                to.display()
+            );
+            retired = true;
+        }
+        if retired {
+            sync_dir(&dir);
+        }
+        Ok(())
+    }
+
+    /// Requires the template lock. Moved-aside versions of `id` that still have a real
+    /// `data-base` directory and a regular manifest naming `id`. A version whose removal
+    /// started has no manifest any more and is never restored. A version that cannot be
+    /// inspected or read is an error, not a missing candidate.
+    fn complete_backups(&self, id: &str) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for path in self.backups(id)? {
+            let base = path.join("data-base");
+            match base.symlink_metadata() {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    tracing::warn!(
+                        "ignoring {}: its data-base is not a real directory",
+                        path.display()
+                    );
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to inspect {}", base.display()));
+                }
+            }
+            let manifest = path.join("template.toml");
+            match manifest.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {}
+                Ok(_) => {
+                    tracing::warn!(
+                        "ignoring {}: its manifest is not a regular file",
+                        path.display()
+                    );
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("failed to inspect {}", manifest.display()));
+                }
+            }
+            TemplateManifest::read_checked(&manifest, id).with_context(|| {
+                format!(
+                    "cannot tell whether {} is a complete previous version of template `{id}`; \
+                     nothing was changed",
+                    path.display()
+                )
+            })?;
+            out.push(path);
+        }
+        Ok(out)
+    }
+
+    /// Deletes a template that no instance uses. Derived guests keep only their delta in
+    /// `data-upper` and cannot boot without the template, so a template with dependents is
+    /// refused even if the caller skipped its own check. Previous versions left behind by
+    /// interrupted updates are retired first, so the deleted template can never be restored
+    /// from them. The directory is renamed to a hidden name before its files are removed,
+    /// so an interrupted removal never leaves a partial template in use.
     pub fn delete(&self, name: &str) -> Result<()> {
         let id = sanitize_name(name)?;
+        let lock = self.lock()?;
+        self.recover_locked(&id)?;
         let dir = self.paths.template_dir(&id);
         let meta = match dir.symlink_metadata() {
             Ok(meta) => meta,
@@ -284,20 +611,70 @@ impl TemplateStore {
                 dir.display()
             );
         }
-        fs::remove_dir_all(&dir)
-            .with_context(|| format!("failed to delete template {}", dir.display()))
+        let dependents = ferrodroid_core::guard::template_dependents(&self.paths, &id)
+            .with_context(|| format!("cannot delete template `{id}`"))?;
+        if !dependents.is_empty() {
+            bail!(
+                "cannot delete template `{id}`: it is used by {}. Delete those instances \
+                 first. Nothing was changed.",
+                dependents
+                    .iter()
+                    .map(|d| format!("`{d}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        self.retire_backups(&id)
+            .with_context(|| format!("cannot delete template `{id}`; it was left in place"))?;
+        let doomed = self
+            .paths
+            .templates_dir()
+            .join(format!(".{id}.deleting-{}", unique_suffix()));
+        fs::rename(&dir, &doomed).with_context(|| {
+            format!(
+                "failed to delete template {}; it was left unchanged",
+                dir.display()
+            )
+        })?;
+        sync_dir(&self.paths.templates_dir());
+        drop(lock);
+        fs::remove_dir_all(&doomed).with_context(|| {
+            format!(
+                "template `{id}` was removed, but deleting its files at {} failed",
+                doomed.display()
+            )
+        })
     }
 
     /// After patching a master Game-Template (e.g. a big Epic Seven update), derived instances
     /// may have older shadowed copies of APKs or heavy assets sitting in their `data-upper`.
     ///
-    /// `rebase_instance` surgically removes shadowed APK/OBB/asset files for the specified
-    /// package names from `data-upper` so the instance immediately sees the fresh `data-base`
-    /// patch, while **preserving** `/data/data/<pkg>/shared_prefs` & `databases` (account logins!).
+    /// `rebase_instance` removes shadowed APK/OBB/asset copies for the specified package names
+    /// from `data-upper` so the instance immediately sees the fresh `data-base` patch, while
+    /// **preserving** the guest's own data, sign-ins and saves:
+    ///
+    /// * The instance must be derived from a template that is present and valid (an
+    ///   interrupted template update is restored first). Otherwise nothing is removed. The
+    ///   template lock is held throughout, so the template cannot be replaced or deleted
+    ///   while its guests are pruned against it.
+    /// * A guest APK directory is only removed when the template ships the package with a
+    ///   real, non-empty `base.apk`. A guest-only app is never removed, because Android would
+    ///   otherwise drop the app together with its data.
+    /// * In OBB and Epic Seven `gameres` directories, a guest file is only removed when the
+    ///   template has a regular file at the same path, and a non-empty guest file is never
+    ///   replaced by an empty one. Guest-only files, symlinks and OverlayFS whiteouts stay;
+    ///   a directory is removed only once it is empty and the template has it too.
+    /// * App data (`/data/data/<pkg>` apart from caches) and generic
+    ///   `Android/data/<pkg>/files` directories, which can hold saves or sign-ins, are never
+    ///   touched.
+    /// * Every path is moved into a hidden trash directory of the instance first and deleted
+    ///   afterwards, so an interruption never leaves a half-removed directory. If that move
+    ///   is impossible (for example `data-upper` on its own filesystem), the rebase stops
+    ///   instead of deleting in place. The next rebase of the instance empties leftover trash.
     ///
     /// All package names are validated before anything is removed. Package directories are
     /// matched exactly (`<pkg>` or `<pkg>-<suffix>`), never by prefix, and removal never
-    /// follows a symlink out of `data-upper`.
+    /// follows a symlink out of `data-upper` or into the template.
     pub fn rebase_instance(
         &self,
         instance_id: &str,
@@ -306,6 +683,14 @@ impl TemplateStore {
         validate_id(instance_id)?;
         let packages = validate_package_names(package_names)?;
 
+        let cfg = InstanceStore::new(self.paths.clone())
+            .load(instance_id)
+            .with_context(|| format!("cannot rebase instance `{instance_id}`"))?;
+        let Some(template) = cfg.data_template.as_deref() else {
+            bail!(
+                "instance `{instance_id}` does not use a Game-Template, so there is nothing to rebase"
+            );
+        };
         let upper = self.paths.instance_data_upper(instance_id);
         match upper.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {}
@@ -319,44 +704,64 @@ impl TemplateStore {
             ),
         }
 
-        let mut summary = RebaseSummary::default();
+        let rebase = |lower: &Path| -> Result<RebaseSummary> {
+            let mut summary = RebaseSummary::default();
+            let instance_dir = self.paths.instance_dir(instance_id);
+            purge_rebase_trash(&instance_dir, &mut summary);
+            let mut trash = Trash::new(instance_dir);
+            let result = (|| -> Result<()> {
+                for pkg in &packages {
+                    // 1. Heavy external OBB and downloaded asset files that the template
+                    //    replaces. Epic Seven keeps config.db (or an OverlayFS mask hiding the
+                    //    template copy) beside gameres; other games may keep saves in
+                    //    `files`, so only Epic Seven's resource directory is refreshed.
+                    let mut replaced = vec![PathBuf::from("media/0/Android/obb").join(pkg)];
+                    if pkg == "com.stove.epic7.google" {
+                        replaced.push(
+                            PathBuf::from("media/0/Android/data")
+                                .join(pkg)
+                                .join("files/gameres"),
+                        );
+                    }
+                    for rel in replaced {
+                        prune_replaced(&upper, lower, &rel, &mut trash, &mut summary)?;
+                    }
 
-        for pkg in &packages {
-            // 1. Heavy external OBB & downloaded asset files in `/data/media/0/Android/...`,
-            //    plus internal app code_cache / cache (never touches shared_prefs or databases!)
-            // Epic Seven keeps config.db (or an OverlayFS mask hiding the
-            // template copy) beside gameres. Never expose the old profile by
-            // removing its whole files directory during an asset update.
-            let mut assets = PathBuf::from("media/0/Android/data")
-                .join(pkg)
-                .join("files");
-            if pkg == "com.stove.epic7.google" {
-                assets.push("gameres");
-            }
-            let direct_targets = [
-                PathBuf::from("media/0/Android/obb").join(pkg),
-                assets,
-                PathBuf::from("media/0/Android/data")
-                    .join(pkg)
-                    .join("cache"),
-                PathBuf::from("data").join(pkg).join("cache"),
-                PathBuf::from("data").join(pkg).join("code_cache"),
-                PathBuf::from("user/0").join(pkg).join("cache"),
-                PathBuf::from("user/0").join(pkg).join("code_cache"),
-            ];
+                    // 2. Caches are regenerated by Android and never hold sign-ins.
+                    let caches = [
+                        PathBuf::from("media/0/Android/data")
+                            .join(pkg)
+                            .join("cache"),
+                        PathBuf::from("data").join(pkg).join("cache"),
+                        PathBuf::from("data").join(pkg).join("code_cache"),
+                        PathBuf::from("user/0").join(pkg).join("cache"),
+                        PathBuf::from("user/0").join(pkg).join("code_cache"),
+                    ];
+                    for rel in caches {
+                        remove_contained(&upper, &rel, &mut trash, &mut summary)?;
+                    }
 
-            for rel in direct_targets {
-                remove_contained(&upper, &rel, &mut summary)?;
-            }
-
-            // 2. Shadowed APK/ART directories in `/data/app/~~<rand>/<pkg>-<rand>/` or `/data/app/<pkg>-...`
-            let app_dir = upper.join("app");
-            if app_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-                remove_matching_app_dirs(&app_dir, pkg, &mut summary, true)?;
-            }
-        }
-
-        Ok(summary)
+                    // 3. Shadowed APK/ART directories in `/data/app/~~<rand>/<pkg>-<rand>/`
+                    //    or `/data/app/<pkg>-...`, only if the template ships the package.
+                    let app_dir = upper.join("app");
+                    if app_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                        && template_has_app(lower, pkg)?
+                    {
+                        for path in matching_app_dirs(&app_dir, pkg, true)? {
+                            let bytes = dir_size(&path);
+                            trash.discard(&path)?;
+                            summary.reclaimed_bytes += bytes;
+                            summary.removed_paths.push(path);
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            trash.finish();
+            result.map(|()| summary)
+        };
+        self.with_data_base(template, rebase)
+            .with_context(|| format!("rebasing `{instance_id}` onto template `{template}` failed"))
     }
 
     /// Rejects capture sources that do not exist or are derived from a template.
@@ -384,23 +789,28 @@ impl TemplateStore {
 
 /// Replaces the existing directory `target` with `staging` without losing data: the old
 /// directory is first renamed to `backup`, and renamed back if the staged tree cannot be
-/// published.
+/// published. A crash in between leaves `backup` complete, which
+/// [`TemplateStore::recover_interrupted`] restores. The caller holds the template lock.
 fn replace_dir(staging: StagingDir, target: &Path, backup: &Path) -> Result<()> {
+    let parent = target.parent().unwrap_or(Path::new("."));
     fs::rename(target, backup).with_context(|| {
         format!(
             "failed to move existing {} aside; it was left unchanged",
             target.display()
         )
     })?;
+    sync_dir(parent);
+    if crashpoint("template-moved-aside") {
+        std::mem::forget(staging);
+        bail!("injected crash after moving {} aside", target.display());
+    }
     match staging.publish(target) {
         Ok(()) => {
-            if let Err(err) = fs::remove_dir_all(backup) {
-                tracing::warn!(
-                    "replaced {}, but failed to remove the previous version at {}: {err}",
-                    target.display(),
-                    backup.display()
-                );
+            sync_dir(parent);
+            if crashpoint("template-published") {
+                bail!("injected crash after publishing {}", target.display());
             }
+            discard_backup(target, backup);
             Ok(())
         }
         Err(publish_err) => match fs::rename(backup, target) {
@@ -415,6 +825,30 @@ fn replace_dir(staging: StagingDir, target: &Path, backup: &Path) -> Result<()> 
                 backup.display()
             ))),
         },
+    }
+}
+
+/// Removes a replaced template version. Its manifest goes first, so a removal that is
+/// interrupted halfway can never be mistaken for a complete version and restored.
+fn discard_backup(target: &Path, backup: &Path) {
+    match fs::remove_file(backup.join("template.toml")) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => {
+            tracing::warn!(
+                "replaced {}, but the previous version at {} could not be removed: {err}",
+                target.display(),
+                backup.display()
+            );
+            return;
+        }
+    }
+    if let Err(err) = fs::remove_dir_all(backup) {
+        tracing::warn!(
+            "replaced {}, but failed to remove the previous version at {}: {err}",
+            target.display(),
+            backup.display()
+        );
     }
 }
 
@@ -474,8 +908,167 @@ fn ancestors_are_real_dirs(base: &Path, rel: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Metadata of `base/rel` reached without following a symlink, or `None` if it is missing
+/// or behind a symlinked or non-directory ancestor.
+fn contained_meta(base: &Path, rel: &Path) -> Result<Option<fs::Metadata>> {
+    if !ancestors_are_real_dirs(base, rel)? {
+        return Ok(None);
+    }
+    let path = base.join(rel);
+    match path.symlink_metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+/// Removes guest copies below `upper/rel` that the template replaces. A regular guest file
+/// goes only when `lower` has a regular file at the same path that is not an empty stand-in
+/// for a non-empty guest file. Guest-only entries, symlinks and whiteouts stay. A directory
+/// is removed only after it became empty and only when the template has that directory.
+fn prune_replaced(
+    upper: &Path,
+    lower: &Path,
+    rel: &Path,
+    trash: &mut Trash,
+    summary: &mut RebaseSummary,
+) -> Result<()> {
+    let Some(guest) = contained_meta(upper, rel)? else {
+        return Ok(());
+    };
+    let Some(template) = contained_meta(lower, rel)? else {
+        return Ok(());
+    };
+    let path = upper.join(rel);
+    if guest.is_file() {
+        if template.is_file() && (template.len() > 0 || guest.len() == 0) {
+            trash.discard(&path)?;
+            summary.reclaimed_bytes += guest.len();
+            summary.removed_paths.push(path);
+        }
+        return Ok(());
+    }
+    if !guest.is_dir() || !template.is_dir() {
+        return Ok(());
+    }
+    let mut names = Vec::new();
+    for entry in
+        fs::read_dir(&path).with_context(|| format!("failed to read {}", path.display()))?
+    {
+        names.push(
+            entry
+                .with_context(|| format!("failed to read {}", path.display()))?
+                .file_name(),
+        );
+    }
+    names.sort();
+    for name in names {
+        prune_replaced(upper, lower, &rel.join(name), trash, summary)?;
+    }
+    let empty = fs::read_dir(&path)
+        .with_context(|| format!("failed to read {}", path.display()))?
+        .next()
+        .is_none();
+    if empty {
+        trash.discard(&path)?;
+        summary.removed_paths.push(path);
+    }
+    Ok(())
+}
+
+/// Paths a rebase committed to deleting. They are renamed into a hidden directory next to
+/// `data-upper` first, so each one disappears atomically from the guest's view.
+struct Trash {
+    instance_dir: PathBuf,
+    dir: Option<PathBuf>,
+    count: usize,
+    crashed: bool,
+}
+
+impl Trash {
+    fn new(instance_dir: PathBuf) -> Self {
+        Self {
+            instance_dir,
+            dir: None,
+            count: 0,
+            crashed: false,
+        }
+    }
+
+    fn discard(&mut self, path: &Path) -> Result<()> {
+        let dir = match &self.dir {
+            Some(dir) => dir.clone(),
+            None => {
+                let dir = self
+                    .instance_dir
+                    .join(format!("{REBASE_TRASH_PREFIX}{}", unique_suffix()));
+                fs::create_dir(&dir)
+                    .with_context(|| format!("failed to create {}", dir.display()))?;
+                self.dir = Some(dir.clone());
+                dir
+            }
+        };
+        let dest = dir.join(self.count.to_string());
+        self.count += 1;
+        // Deleting in place could leave a half-removed directory behind, so a path that
+        // cannot be moved atomically (for example across filesystems) stops the rebase.
+        fs::rename(path, &dest).with_context(|| {
+            format!(
+                "failed to move shadowed path {} aside; it was left in place and the rebase stopped",
+                path.display()
+            )
+        })?;
+        if crashpoint("rebase-moved") {
+            self.crashed = true;
+            bail!("injected crash after moving {} aside", path.display());
+        }
+        Ok(())
+    }
+
+    fn finish(self) {
+        if self.crashed {
+            return;
+        }
+        if let Some(dir) = self.dir
+            && let Err(err) = fs::remove_dir_all(&dir)
+        {
+            tracing::warn!(
+                "rebase finished, but its trash {} could not be removed: {err}",
+                dir.display()
+            );
+        }
+    }
+}
+
+/// Empties trash left behind by an interrupted rebase of the instance.
+fn purge_rebase_trash(instance_dir: &Path, summary: &mut RebaseSummary) {
+    let Ok(entries) = fs::read_dir(instance_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let is_trash = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(REBASE_TRASH_PREFIX));
+        if !is_trash || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = entry.path();
+        let bytes = dir_size(&path);
+        match fs::remove_dir_all(&path) {
+            Ok(()) => summary.reclaimed_bytes += bytes,
+            Err(err) => tracing::warn!("failed to empty {}: {err}", path.display()),
+        }
+    }
+}
+
 /// Removes `base/rel` if present, without following symlinks out of `base`.
-fn remove_contained(base: &Path, rel: &Path, summary: &mut RebaseSummary) -> Result<()> {
+fn remove_contained(
+    base: &Path,
+    rel: &Path,
+    trash: &mut Trash,
+    summary: &mut RebaseSummary,
+) -> Result<()> {
     if !ancestors_are_real_dirs(base, rel)? {
         tracing::warn!(
             "skipping {}: a parent directory is a symlink",
@@ -484,20 +1077,15 @@ fn remove_contained(base: &Path, rel: &Path, summary: &mut RebaseSummary) -> Res
         return Ok(());
     }
     let target = base.join(rel);
-    let meta = match target.symlink_metadata() {
-        Ok(meta) => meta,
+    match target.symlink_metadata() {
+        Ok(_) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(err).with_context(|| format!("failed to inspect {}", target.display()));
         }
-    };
-    let bytes = dir_size(&target);
-    if meta.is_dir() {
-        fs::remove_dir_all(&target)
-    } else {
-        fs::remove_file(&target)
     }
-    .with_context(|| format!("failed to remove shadowed path {}", target.display()))?;
+    let bytes = dir_size(&target);
+    trash.discard(&target)?;
     summary.reclaimed_bytes += bytes;
     summary.removed_paths.push(target);
     Ok(())
@@ -653,15 +1241,11 @@ fn remove_identity_file(base: &Path, rel: &Path, failures: &mut Vec<String>) {
     }
 }
 
-/// Removes `<pkg>` / `<pkg>-<suffix>` directories in `app_dir`. Android 11+ wraps them in one
+/// Finds `<pkg>` / `<pkg>-<suffix>` directories in `app_dir`. Android 11+ wraps them in one
 /// level of `~~<hash>` directories, which is searched when `descend` is set. Symlinks are
-/// never followed or removed as matches.
-fn remove_matching_app_dirs(
-    app_dir: &Path,
-    pkg: &str,
-    summary: &mut RebaseSummary,
-    descend: bool,
-) -> Result<()> {
+/// never followed or returned as matches.
+fn matching_app_dirs(app_dir: &Path, pkg: &str, descend: bool) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
     let entries =
         fs::read_dir(app_dir).with_context(|| format!("failed to read {}", app_dir.display()))?;
     for entry in entries {
@@ -672,17 +1256,35 @@ fn remove_matching_app_dirs(
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         if app_dir_matches(&name, pkg) {
-            let bytes = dir_size(&path);
-            fs::remove_dir_all(&path)
-                .with_context(|| format!("failed to remove shadowed path {}", path.display()))?;
-            summary.reclaimed_bytes += bytes;
-            summary.removed_paths.push(path);
+            out.push(path);
         } else if descend && name.starts_with("~~") {
             // Android 11+ randomized wrapper directory: `/data/app/~~<hash>/<pkg>-<hash>`
-            remove_matching_app_dirs(&path, pkg, summary, false)?;
+            out.extend(matching_app_dirs(&path, pkg, false)?);
         }
     }
-    Ok(())
+    out.sort();
+    Ok(out)
+}
+
+/// Whether the template's `data-base` ships `pkg` with a real, non-empty `base.apk`. A
+/// directory that is merely named like the package does not count.
+fn template_has_app(lower: &Path, pkg: &str) -> Result<bool> {
+    let app_dir = lower.join("app");
+    if !app_dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok(false);
+    }
+    for dir in matching_app_dirs(&app_dir, pkg, true)? {
+        let apk = dir.join("base.apk");
+        match apk.symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.len() > 0 => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", apk.display()));
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Package names cannot contain `-`, so `<pkg>-` unambiguously separates the package from
@@ -716,8 +1318,9 @@ fn dir_size(path: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instance_store::test_support::{Fixture, leftovers, make_unreadable};
+    use crate::instance_store::test_support::{Fixture, arm_crash, leftovers, make_unreadable};
     use ferrodroid_core::{DevicePreset, InstanceConfig};
+    use std::collections::BTreeMap;
 
     const PKG: &str = "com.stove.epic7.google";
 
@@ -751,6 +1354,74 @@ mod tests {
             true,
             overwrite,
         )
+    }
+
+    /// Creates an instance derived from `template` and returns its `data-upper`.
+    fn guest(fx: &Fixture, id: &str, template: &str) -> PathBuf {
+        InstanceStore::new(fx.paths.clone())
+            .create_configured(id, "lineage-20", DevicePreset::RogPhone8, |cfg| {
+                cfg.data_template = Some(template.into());
+            })
+            .unwrap();
+        fx.paths.instance_data_upper(id)
+    }
+
+    /// Publishes a template directly, with a file `f` in each of `dirs`.
+    fn fake_template(fx: &Fixture, name: &str, dirs: &[&str]) -> PathBuf {
+        let base = fx.paths.template_data_base(name);
+        fs::create_dir_all(&base).unwrap();
+        for rel in dirs {
+            fs::create_dir_all(base.join(rel)).unwrap();
+            fs::write(base.join(rel).join("f"), "template").unwrap();
+        }
+        let manifest = TemplateManifest {
+            name: name.into(),
+            description: String::new(),
+            source_instance: "master".into(),
+            base_image: "lineage-20".into(),
+            sanitized_identity: true,
+            data_base: base.clone(),
+        };
+        fs::write(
+            fx.paths.template_manifest_path(name),
+            toml::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        base
+    }
+
+    fn put(root: &Path, rel: &str, contents: &str) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    /// Every regular file below `dir` with its contents.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let ft = entry.file_type().unwrap();
+                if ft.is_dir() {
+                    walk(root, &path, out);
+                } else if ft.is_file() {
+                    let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    /// What a guest sees at `rel` through OverlayFS: its own copy, else the template's.
+    fn merged(fx: &Fixture, guest: &str, rel: &str) -> Option<String> {
+        let own = fx.paths.instance_data_upper(guest).join(rel);
+        if own.symlink_metadata().is_ok() {
+            return fs::read_to_string(own).ok();
+        }
+        fs::read_to_string(fx.paths.template_data_base("epic7-base").join(rel)).ok()
     }
 
     fn template_pack(fx: &Fixture) -> String {
@@ -831,7 +1502,12 @@ mod tests {
     fn capture_sanitizes_identity_and_rebase_preserves_account_logins() {
         let fx = Fixture::new("tpl-basic");
         let paths = &fx.paths;
-        master(&fx, "e7-master", "v1");
+        let src = master(&fx, "e7-master", "v1");
+        put(
+            &src,
+            "media/0/Android/data/com.stove.epic7.google/files/gameres/new.pack",
+            "v1",
+        );
 
         let store = TemplateStore::new(paths.clone());
         let manifest = capture(&store, "e7-master", false).unwrap();
@@ -857,18 +1533,13 @@ mod tests {
         );
 
         // Simulate a derived instance `e7-1` that shadowed assets + saved its account login prefs.
-        let upper = paths.instance_data_upper("e7-1");
+        let upper = guest(&fx, "e7-1", "epic7-base");
         let files = upper.join("media/0/Android/data").join(PKG).join("files");
         fs::create_dir_all(files.join("gameres")).unwrap();
         fs::write(files.join("config.db"), b"guest").unwrap();
-        fs::write(
-            upper
-                .join("media/0/Android/data")
-                .join(PKG)
-                .join("files/gameres/old.pack"),
-            vec![1u8; 2048],
-        )
-        .unwrap();
+        // A stale copy of a template asset and a resource only this guest has.
+        fs::write(files.join("gameres/new.pack"), vec![1u8; 2048]).unwrap();
+        fs::write(files.join("gameres/guest-only.pack"), b"mine").unwrap();
         fs::create_dir_all(upper.join("data").join(PKG).join("shared_prefs")).unwrap();
         fs::write(
             upper
@@ -881,7 +1552,11 @@ mod tests {
 
         let summary = store.rebase_instance("e7-1", &[PKG.to_string()]).unwrap();
         assert_eq!(summary.reclaimed_bytes, 2048);
-        assert!(!files.join("gameres").exists());
+        assert!(!files.join("gameres/new.pack").exists());
+        assert_eq!(
+            fs::read(files.join("gameres/guest-only.pack")).unwrap(),
+            b"mine"
+        );
         assert_eq!(fs::read(files.join("config.db")).unwrap(), b"guest");
         // Account login MUST be preserved!
         assert!(
@@ -1085,9 +1760,25 @@ mod tests {
     fn rebase_matches_package_names_exactly() {
         let fx = Fixture::new("tpl-rebase-exact");
         let store = TemplateStore::new(fx.paths.clone());
-        let upper = fx.paths.instance_data_upper("e7-1");
+        fake_template(
+            &fx,
+            "game-base",
+            &[
+                "app/~~t/com.example.game-NEW",
+                "media/0/Android/obb/com.example.game",
+                "media/0/Android/data/com.example.game/files",
+            ],
+        );
+        put(
+            &fx.paths.template_data_base("game-base"),
+            "app/~~t/com.example.game-NEW/base.apk",
+            "apk",
+        );
+        let upper = guest(&fx, "e7-1", "game-base");
         let pkg = "com.example.game";
         let keep = [
+            // Generic `files` may hold saves or sign-ins and is never removed.
+            "media/0/Android/data/com.example.game/files",
             "app/com.example.game2-AAAA",
             "app/com.example.game.beta-BBBB",
             "app/com.example.gamex",
@@ -1103,7 +1794,6 @@ mod tests {
             "app/~~h1/com.example.game-DDDD",
             "app/~~h2/com.example.game",
             "media/0/Android/obb/com.example.game",
-            "media/0/Android/data/com.example.game/files",
             "data/com.example.game/cache",
         ];
         for rel in keep.iter().chain(remove.iter()) {
@@ -1126,7 +1816,6 @@ mod tests {
             assert!(!upper.join(rel).exists(), "{rel} must be removed");
         }
         assert!(upper.join("app/~~h1/~~deep/com.example.game-X").exists());
-        assert_eq!(summary.removed_paths.len(), remove.len());
         assert_eq!(summary.reclaimed_bytes, 4 * remove.len() as u64);
     }
 
@@ -1161,8 +1850,15 @@ mod tests {
     fn rebase_does_not_follow_symlinks_out_of_data_upper() {
         let fx = Fixture::new("tpl-rebase-link");
         let store = TemplateStore::new(fx.paths.clone());
-        let upper = fx.paths.instance_data_upper("e7-1");
-        fs::create_dir_all(&upper).unwrap();
+        fake_template(
+            &fx,
+            "game-base",
+            &[
+                "app/com.example.game-T",
+                "media/0/Android/obb/com.example.game",
+            ],
+        );
+        let upper = guest(&fx, "e7-1", "game-base");
         let outside = fx.root.join("outside");
         fs::create_dir_all(outside.join("0/Android/obb/com.example.game")).unwrap();
         fs::write(outside.join("0/Android/obb/com.example.game/main.obb"), "x").unwrap();
@@ -1191,5 +1887,590 @@ mod tests {
         assert!(!app_dir_matches("com.foo2-abc", "com.foo"));
         assert!(!app_dir_matches("com.foo.bar-abc", "com.foo"));
         assert!(!app_dir_matches("com.fo", "com.foo"));
+    }
+
+    const AUTH: &str = "data/com.stove.epic7.google/shared_prefs/com.stove.auth.xml";
+    const SAVE: &str = "data/com.stove.epic7.google/databases/save.db";
+    const CONFIG: &str = "media/0/Android/data/com.stove.epic7.google/files/config.db";
+    const ACCOUNTS: &str = "system_ce/0/accounts_ce.db";
+    const SSAID: &str = "system/users/0/settings_ssaid.xml";
+    const CHUNK: &str = "media/0/Android/data/com.stove.epic7.google/files/gameres/chunk";
+    const OBB: &str = "media/0/Android/obb/com.stove.epic7.google/main.obb";
+
+    /// Signs a synthetic guest in: account, game session, save and device identity.
+    fn sign_in(upper: &Path, who: &str) {
+        for rel in [AUTH, SAVE, CONFIG, ACCOUNTS, SSAID] {
+            put(upper, rel, &format!("{who}:{rel}"));
+        }
+        put(upper, "data/com.stove.epic7.google/cache/tmp", "cache");
+    }
+
+    fn assert_signed_in(fx: &Fixture, guest: &str) {
+        for rel in [AUTH, SAVE, CONFIG, ACCOUNTS, SSAID] {
+            assert_eq!(
+                merged(fx, guest, rel).as_deref(),
+                Some(format!("{guest}:{rel}").as_str()),
+                "{guest} lost {rel}"
+            );
+        }
+    }
+
+    fn crash_capture(store: &TemplateStore, point: &str) -> String {
+        let _armed = arm_crash(point);
+        let err = capture(store, "e7-master", true).unwrap_err();
+        format!("{err:#}")
+    }
+
+    /// Roadmap blocker: capture a pre-login template, sign two guests in separately, patch
+    /// the game, interrupt the update at every stage, finish it and rebase both guests.
+    #[test]
+    fn guest_profiles_survive_interrupted_and_completed_template_update() {
+        let fx = Fixture::new("tpl-guest-update");
+        let store = TemplateStore::new(fx.paths.clone());
+        let instances = InstanceStore::new(fx.paths.clone());
+
+        // Pre-login master: game assets and APK, a device identity, no account yet.
+        let src = master(&fx, "e7-master", "v1");
+        put(&src, CHUNK, "v1");
+        put(&src, OBB, "obb-v1");
+        put(&src, "app/~~h1/com.stove.epic7.google-A/base.apk", "apk-v1");
+        put(
+            &src,
+            "data/com.stove.epic7.google/shared_prefs/first_run.xml",
+            "master",
+        );
+        let v1 = capture(&store, "e7-master", false).unwrap();
+        assert!(guest_private_paths(&v1.data_base).unwrap().is_empty());
+        assert!(!v1.data_base.join(SSAID).exists());
+
+        let g1 = guest(&fx, "guest-1", "epic7-base");
+        let g2 = guest(&fx, "guest-2", "epic7-base");
+        sign_in(&g1, "guest-1");
+        sign_in(&g2, "guest-2");
+        // guest-1 downloaded a patch itself and updated the app on its own.
+        put(&g1, CHUNK, "v1-guest-patch");
+        put(
+            &g1,
+            "app/~~g1/com.stove.epic7.google-G1/base.apk",
+            "apk-guest",
+        );
+        // guest-2 installed an app and an OBB that the template does not ship.
+        put(&g2, "app/~~n/com.example.notes-N/base.apk", "notes");
+        put(&g2, "data/com.example.notes/databases/notes.db", "my notes");
+        put(
+            &g2,
+            "media/0/Android/obb/com.example.notes/main.obb",
+            "notes-obb",
+        );
+        let before = [snapshot(&g1), snapshot(&g2)];
+
+        // Patch the game on the master.
+        master(&fx, "e7-master", "v2");
+        put(&src, CHUNK, "v2");
+        put(&src, OBB, "obb-v2");
+        fs::remove_dir_all(src.join("app/~~h1")).unwrap();
+        put(&src, "app/~~h2/com.stove.epic7.google-B/base.apk", "apk-v2");
+
+        // Interrupted before the swap and between moving v1 aside and publishing v2.
+        for point in ["capture-staged", "template-moved-aside"] {
+            let msg = crash_capture(&store, point);
+            assert!(msg.contains("injected crash"), "{msg}");
+            // The old template is restored on first use and stays bootable.
+            let tpl = store.get("epic7-base").unwrap();
+            assert_eq!(
+                TemplateManifest::read_for_base(&tpl.data_base)
+                    .unwrap()
+                    .name,
+                tpl.name
+            );
+            assert_eq!(template_pack(&fx), "v1");
+            assert_eq!(store.list().unwrap().len(), 1);
+            assert!(
+                leftovers(&fx.paths.templates_dir())
+                    .iter()
+                    .all(|n| n.contains(".staging-")),
+                "{:?}",
+                leftovers(&fx.paths.templates_dir())
+            );
+            assert_eq!([snapshot(&g1), snapshot(&g2)], before);
+            assert_eq!(merged(&fx, "guest-2", CHUNK).as_deref(), Some("v1"));
+        }
+
+        // Both guests are still signed in after the interrupted updates.
+        assert_signed_in(&fx, "guest-1");
+        assert_signed_in(&fx, "guest-2");
+
+        // Complete the update, then rebase both guests.
+        let v2 = capture(&store, "e7-master", true).unwrap();
+        assert_eq!(template_pack(&fx), "v2");
+        assert!(guest_private_paths(&v2.data_base).unwrap().is_empty());
+        for rel in [ACCOUNTS, SSAID] {
+            assert!(
+                !v2.data_base.join(rel).exists(),
+                "{rel} leaked into the template"
+            );
+        }
+        let pkgs = [PKG.to_string(), "com.example.notes".to_string()];
+        for id in ["guest-1", "guest-2"] {
+            store.rebase_instance(id, &pkgs).unwrap();
+        }
+
+        // Patched assets come from the new template.
+        for id in ["guest-1", "guest-2"] {
+            assert_eq!(merged(&fx, id, CHUNK).as_deref(), Some("v2"));
+            assert_eq!(merged(&fx, id, OBB).as_deref(), Some("obb-v2"));
+            assert!(
+                !fx.paths
+                    .instance_data_upper(id)
+                    .join("data/com.stove.epic7.google/cache")
+                    .exists()
+            );
+            assert!(leftovers(&fx.paths.instance_dir(id)).is_empty());
+        }
+        assert!(!g1.join("app/~~g1/com.stove.epic7.google-G1").exists());
+        // Sign-ins, saves and identities stay private to each guest.
+        assert_signed_in(&fx, "guest-1");
+        assert_signed_in(&fx, "guest-2");
+        assert_ne!(merged(&fx, "guest-1", AUTH), merged(&fx, "guest-2", AUTH));
+        // Guest-only apps and their assets are not removed.
+        for rel in [
+            "app/~~n/com.example.notes-N/base.apk",
+            "data/com.example.notes/databases/notes.db",
+            "media/0/Android/obb/com.example.notes/main.obb",
+        ] {
+            assert_eq!(fs::read(g2.join(rel)).unwrap(), before[1][Path::new(rel)]);
+        }
+        assert_eq!(instances.list().unwrap().len(), 3);
+        assert!(leftovers(&fx.paths.instances_dir()).is_empty());
+    }
+
+    #[test]
+    fn keeping_accounts_in_a_template_stays_an_explicit_opt_in() {
+        let fx = Fixture::new("tpl-keep-accounts");
+        let store = TemplateStore::new(fx.paths.clone());
+        let src = master(&fx, "e7-master", "v1");
+        sign_in(&src, "master");
+        let sanitized = capture(&store, "e7-master", false).unwrap();
+        assert!(sanitized.sanitized_identity);
+        assert!(!sanitized.data_base.join(ACCOUNTS).exists());
+        assert!(!sanitized.data_base.join(AUTH).exists());
+
+        let kept = store
+            .capture_from_instance("shared-login", "e7-master", "img", "", false, false)
+            .unwrap();
+        assert!(!kept.sanitized_identity);
+        for rel in [ACCOUNTS, AUTH, SSAID] {
+            assert_eq!(
+                fs::read_to_string(kept.data_base.join(rel)).unwrap(),
+                format!("master:{rel}")
+            );
+        }
+    }
+
+    #[test]
+    fn crash_after_publish_keeps_new_template_and_never_restores_partial_versions() {
+        let fx = Fixture::new("tpl-crash-published");
+        let store = TemplateStore::new(fx.paths.clone());
+        master(&fx, "e7-master", "v1");
+        capture(&store, "e7-master", false).unwrap();
+        master(&fx, "e7-master", "v2");
+        crash_capture(&store, "template-published");
+        assert_eq!(template_pack(&fx), "v2");
+        let stale = leftovers(&fx.paths.templates_dir());
+        assert_eq!(stale.len(), 1, "{stale:?}");
+        assert!(stale[0].starts_with(".epic7-base.old-"), "{stale:?}");
+        // The next use retires the superseded v1 without deleting it.
+        assert_eq!(store.get("epic7-base").unwrap().name, "epic7-base");
+        let retired = leftovers(&fx.paths.templates_dir());
+        assert_eq!(retired.len(), 1, "{retired:?}");
+        assert!(
+            retired[0].starts_with(".epic7-base.retired-"),
+            "{retired:?}"
+        );
+        let retired = fx.paths.templates_dir().join(&retired[0]);
+        assert!(retired.join("template.toml").is_file());
+
+        // Losing the live template later must not bring v1 back.
+        fs::remove_dir_all(fx.paths.template_dir("epic7-base")).unwrap();
+        assert!(store.get("epic7-base").is_err());
+        assert!(store.list().unwrap().is_empty());
+
+        // A removal that already dropped the manifest must never come back as the template.
+        let partial = fx.paths.templates_dir().join(".epic7-base.old-partial");
+        fs::create_dir_all(partial.join("data-base")).unwrap();
+        assert!(!store.recover_interrupted("epic7-base").unwrap());
+        assert!(store.list().unwrap().is_empty());
+        // Nothing was cleaned up behind the user's back either.
+        assert!(partial.join("data-base").is_dir());
+        assert!(retired.join("data-base").is_dir());
+    }
+
+    #[test]
+    fn ambiguous_previous_versions_are_left_for_the_user() {
+        let fx = Fixture::new("tpl-ambiguous");
+        let store = TemplateStore::new(fx.paths.clone());
+        fake_template(&fx, "epic7-base", &["app"]);
+        let dir = fx.paths.template_dir("epic7-base");
+        let first = fx.paths.templates_dir().join(".epic7-base.old-1");
+        let second = fx.paths.templates_dir().join(".epic7-base.old-2");
+        copy_tree_reflink(&dir, &first).unwrap();
+        fs::rename(&dir, &second).unwrap();
+
+        let err = store.get("epic7-base").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("2 previous versions"),
+            "{err:#}"
+        );
+        assert!(store.list().unwrap().is_empty());
+        assert!(first.join("template.toml").exists());
+        assert!(second.join("template.toml").exists());
+        assert!(dir.symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn interrupted_rebase_keeps_private_data_and_the_next_rebase_finishes() {
+        let fx = Fixture::new("tpl-rebase-crash");
+        let store = TemplateStore::new(fx.paths.clone());
+        fake_template(
+            &fx,
+            "epic7-base",
+            &[
+                "media/0/Android/data/com.stove.epic7.google/files/gameres",
+                "media/0/Android/obb/com.stove.epic7.google",
+                "app/~~t/com.stove.epic7.google-T",
+            ],
+        );
+        let base = fx.paths.template_data_base("epic7-base");
+        put(&base, CHUNK, "new");
+        put(&base, OBB, "new");
+        put(&base, "app/~~t/com.stove.epic7.google-T/base.apk", "apk");
+        let upper = guest(&fx, "guest-1", "epic7-base");
+        sign_in(&upper, "guest-1");
+        put(&upper, CHUNK, "old");
+        put(&upper, OBB, "old");
+        put(&upper, "app/~~g/com.stove.epic7.google-G/base.apk", "old");
+
+        {
+            let _armed = arm_crash("rebase-moved");
+            let err = store.rebase_instance("guest-1", &[PKG.to_string()]);
+            assert!(format!("{:#}", err.unwrap_err()).contains("injected crash"));
+        }
+        // The guest's view never shows a half-removed directory or a lost sign-in.
+        assert_signed_in(&fx, "guest-1");
+        let trash = leftovers(&fx.paths.instance_dir("guest-1"));
+        assert_eq!(trash.len(), 1, "{trash:?}");
+        assert!(trash[0].starts_with(REBASE_TRASH_PREFIX));
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(
+            InstanceStore::new(fx.paths.clone()).list().unwrap().len(),
+            1
+        );
+
+        let summary = store
+            .rebase_instance("guest-1", &[PKG.to_string()])
+            .unwrap();
+        assert!(summary.reclaimed_bytes > 0);
+        assert!(leftovers(&fx.paths.instance_dir("guest-1")).is_empty());
+        for rel in [CHUNK, OBB, "app/~~g/com.stove.epic7.google-G/base.apk"] {
+            assert!(!upper.join(rel).exists(), "{rel} must be removed");
+        }
+        assert_signed_in(&fx, "guest-1");
+    }
+
+    #[test]
+    fn rebase_refuses_standalone_guests_and_missing_templates() {
+        let fx = Fixture::new("tpl-rebase-refuse");
+        let store = TemplateStore::new(fx.paths.clone());
+        let instances = InstanceStore::new(fx.paths.clone());
+        let solo = instances
+            .create("solo", "lineage-20", DevicePreset::RogPhone8)
+            .unwrap();
+        let err = store
+            .rebase_instance(&solo.id, &[PKG.to_string()])
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("does not use a Game-Template"),
+            "{err:#}"
+        );
+
+        // The template is gone (and no previous version exists): nothing may be removed.
+        let upper = guest(&fx, "orphan", "epic7-base");
+        sign_in(&upper, "orphan");
+        put(&upper, CHUNK, "only copy");
+        put(
+            &upper,
+            "app/~~g/com.stove.epic7.google-G/base.apk",
+            "only copy",
+        );
+        let before = snapshot(&upper);
+        let err = store
+            .rebase_instance("orphan", &[PKG.to_string()])
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("does not exist"), "{err:#}");
+        assert_eq!(snapshot(&upper), before);
+    }
+
+    #[test]
+    fn delete_refuses_templates_in_use() {
+        let fx = Fixture::new("tpl-delete-in-use");
+        let store = TemplateStore::new(fx.paths.clone());
+        let instances = InstanceStore::new(fx.paths.clone());
+        fake_template(&fx, "epic7-base", &["app"]);
+        guest(&fx, "guest-1", "epic7-base");
+
+        let err = store.delete("epic7-base").unwrap_err();
+        assert!(format!("{err:#}").contains("`guest-1`"), "{err:#}");
+        assert!(
+            fx.paths
+                .template_data_base("epic7-base")
+                .join("app/f")
+                .exists()
+        );
+
+        instances.delete("guest-1").unwrap();
+        store.delete("epic7-base").unwrap();
+        assert!(
+            fx.paths
+                .template_dir("epic7-base")
+                .symlink_metadata()
+                .is_err()
+        );
+        assert!(leftovers(&fx.paths.templates_dir()).is_empty());
+        assert!(leftovers(&fx.paths.instances_dir()).is_empty());
+    }
+
+    #[test]
+    fn deleting_the_live_template_never_resurrects_a_previous_version() {
+        let fx = Fixture::new("tpl-delete-resurrect");
+        let store = TemplateStore::new(fx.paths.clone());
+        master(&fx, "e7-master", "v1");
+        capture(&store, "e7-master", false).unwrap();
+        master(&fx, "e7-master", "v2");
+        crash_capture(&store, "template-published");
+        // The complete v1 is still lying next to the live v2 when the user deletes it.
+        assert!(leftovers(&fx.paths.templates_dir())[0].starts_with(".epic7-base.old-"));
+
+        store.delete("epic7-base").unwrap();
+        assert!(store.get("epic7-base").is_err());
+        assert!(store.list().unwrap().is_empty());
+        assert!(!store.recover_interrupted("epic7-base").unwrap());
+        assert!(
+            fx.paths
+                .template_dir("epic7-base")
+                .symlink_metadata()
+                .is_err()
+        );
+        // v1 is preserved for the user under a name that is never restored.
+        let left = leftovers(&fx.paths.templates_dir());
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(left[0].starts_with(".epic7-base.retired-"), "{left:?}");
+        let pack = fx
+            .paths
+            .templates_dir()
+            .join(&left[0])
+            .join("data-base/media/0/Android/data")
+            .join(PKG)
+            .join("files/data.pack");
+        assert_eq!(fs::read_to_string(pack).unwrap(), "v1");
+
+        // A new capture under the same name starts clean.
+        capture(&store, "e7-master", false).unwrap();
+        assert_eq!(template_pack(&fx), "v2");
+    }
+
+    #[test]
+    fn symlinked_templates_and_previous_versions_are_never_followed() {
+        let fx = Fixture::new("tpl-links");
+        let store = TemplateStore::new(fx.paths.clone());
+        let elsewhere = fx.root.join("elsewhere");
+        fake_template(&fx, "real", &["app"]);
+        copy_tree_reflink(&fx.paths.template_dir("real"), &elsewhere).unwrap();
+        let manifest = fs::read_to_string(fx.paths.template_manifest_path("real")).unwrap();
+        let named = |id: &str| manifest.replace("\"real\"", &format!("\"{id}\""));
+
+        // A symlinked template directory.
+        fs::write(elsewhere.join("template.toml"), named("linked-dir")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, fx.paths.template_dir("linked-dir")).unwrap();
+        // A real directory whose data-base is a symlink.
+        let linked_base = fx.paths.template_dir("linked-base");
+        fs::create_dir_all(&linked_base).unwrap();
+        fs::write(linked_base.join("template.toml"), named("linked-base")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("data-base"), linked_base.join("data-base"))
+            .unwrap();
+        // A real directory whose manifest is a symlink.
+        let linked_manifest = fx.paths.template_dir("linked-manifest");
+        fs::create_dir_all(linked_manifest.join("data-base")).unwrap();
+        let outside_manifest = fx.root.join("manifest.toml");
+        fs::write(&outside_manifest, named("linked-manifest")).unwrap();
+        std::os::unix::fs::symlink(&outside_manifest, linked_manifest.join("template.toml"))
+            .unwrap();
+        for id in ["linked-dir", "linked-base", "linked-manifest"] {
+            assert!(store.get(id).is_err(), "{id} must be rejected");
+            assert!(
+                store.with_data_base(id, |_| Ok(())).is_err(),
+                "{id} must be rejected"
+            );
+        }
+        let names: Vec<_> = store.list().unwrap().into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["real"]);
+
+        // Missing templates are not restored from symlinked previous versions or bases.
+        fs::write(elsewhere.join("template.toml"), named("gone")).unwrap();
+        let backup_link = fx.paths.templates_dir().join(".gone.old-link");
+        std::os::unix::fs::symlink(&elsewhere, &backup_link).unwrap();
+        let backup_base = fx.paths.templates_dir().join(".gone.old-base");
+        fs::create_dir_all(&backup_base).unwrap();
+        fs::write(backup_base.join("template.toml"), named("gone")).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("data-base"), backup_base.join("data-base"))
+            .unwrap();
+        assert!(!store.recover_interrupted("gone").unwrap());
+        assert!(store.get("gone").is_err());
+        assert!(fx.paths.template_dir("gone").symlink_metadata().is_err());
+        assert!(
+            backup_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(elsewhere.join("data-base/app/f").exists());
+    }
+
+    #[test]
+    fn unreadable_previous_versions_are_an_error_not_a_missing_candidate() {
+        let fx = Fixture::new("tpl-unreadable-backup");
+        let store = TemplateStore::new(fx.paths.clone());
+        fake_template(&fx, "epic7-base", &["app"]);
+        let dir = fx.paths.template_dir("epic7-base");
+        let readable = fx.paths.templates_dir().join(".epic7-base.old-1");
+        let unreadable = fx.paths.templates_dir().join(".epic7-base.old-2");
+        copy_tree_reflink(&dir, &readable).unwrap();
+        fs::rename(&dir, &unreadable).unwrap();
+        if !make_unreadable(&unreadable.join("template.toml")) {
+            eprintln!("skipping: running with privileges that bypass file permissions");
+            return;
+        }
+        // Guessing `.old-1` could restore the wrong profile set.
+        let err = store.get("epic7-base").unwrap_err();
+        assert!(format!("{err:#}").contains("cannot tell"), "{err:#}");
+        assert!(dir.symlink_metadata().is_err());
+        assert!(readable.join("template.toml").is_file());
+        assert!(unreadable.join("data-base/app/f").exists());
+    }
+
+    #[test]
+    fn rebase_needs_a_real_replacement_before_removing_guest_payloads() {
+        let fx = Fixture::new("tpl-rebase-replacement");
+        let store = TemplateStore::new(fx.paths.clone());
+        let pkg = "com.example.game";
+        let obb = "media/0/Android/obb/com.example.game";
+        let base = fake_template(&fx, "game-base", &[]);
+        // Only empty or look-alike stand-ins in the template.
+        fs::create_dir_all(base.join("app/~~t/com.example.game-EMPTY")).unwrap();
+        fs::create_dir_all(base.join("app/~~u/com.example.game-LINK")).unwrap();
+        std::os::unix::fs::symlink(
+            fx.root.join("apk"),
+            base.join("app/~~u/com.example.game-LINK/base.apk"),
+        )
+        .unwrap();
+        put(&fx.root, "apk", "outside");
+        fs::create_dir_all(base.join("app/~~v/com.example.game-ZERO")).unwrap();
+        fs::write(base.join("app/~~v/com.example.game-ZERO/base.apk"), "").unwrap();
+        fs::create_dir_all(base.join(obb)).unwrap();
+        put(&base, &format!("{obb}/empty.obb"), "");
+
+        let upper = guest(&fx, "guest-1", "game-base");
+        let guest_apk = "app/~~g/com.example.game-G/base.apk";
+        put(&upper, guest_apk, "guest apk");
+        put(&upper, &format!("{obb}/main.obb"), "guest-only obb");
+        put(&upper, &format!("{obb}/empty.obb"), "guest data");
+        let before = snapshot(&upper);
+        store
+            .rebase_instance("guest-1", &[pkg.to_string()])
+            .unwrap();
+        assert_eq!(snapshot(&upper), before);
+
+        // A real APK and real OBB files replace only the matching guest copies.
+        put(
+            &base,
+            "app/~~w/com.example.game-REAL/base.apk",
+            "template apk",
+        );
+        put(&base, &format!("{obb}/main.obb"), "template obb");
+        put(&upper, &format!("{obb}/patch.obb"), "guest-only patch");
+        let summary = store
+            .rebase_instance("guest-1", &[pkg.to_string()])
+            .unwrap();
+        assert!(!upper.join("app/~~g/com.example.game-G").exists());
+        assert!(!upper.join(format!("{obb}/main.obb")).exists());
+        assert_eq!(
+            fs::read_to_string(upper.join(format!("{obb}/patch.obb"))).unwrap(),
+            "guest-only patch"
+        );
+        assert_eq!(
+            fs::read_to_string(upper.join(format!("{obb}/empty.obb"))).unwrap(),
+            "guest data"
+        );
+        assert_eq!(summary.reclaimed_bytes, 9 + 14);
+        // Whiteout-like and symlinked guest entries are never removed.
+        let link = upper.join(format!("{obb}/link.obb"));
+        std::os::unix::fs::symlink("/nowhere", &link).unwrap();
+        put(&base, &format!("{obb}/link.obb"), "template");
+        store
+            .rebase_instance("guest-1", &[pkg.to_string()])
+            .unwrap();
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+    }
+
+    #[test]
+    fn with_data_base_validates_and_serializes_template_changes() {
+        let fx = Fixture::new("tpl-with-base");
+        let store = TemplateStore::new(fx.paths.clone());
+        let base = fake_template(&fx, "epic7-base", &["app"]);
+        // A manifest pointing elsewhere is never trusted.
+        let manifest_path = fx.paths.template_manifest_path("epic7-base");
+        let raw = fs::read_to_string(&manifest_path).unwrap();
+        let forged = raw.replace(&base.display().to_string(), "/etc");
+        assert_ne!(raw, forged);
+        fs::write(&manifest_path, forged).unwrap();
+        let seen = store
+            .with_data_base("epic7-base", |p| Ok(p.to_path_buf()))
+            .unwrap();
+        assert_eq!(seen, base);
+
+        // An interrupted update is restored before the callback runs.
+        let dir = fx.paths.template_dir("epic7-base");
+        let backup = fx.paths.templates_dir().join(".epic7-base.old-1");
+        fs::rename(&dir, &backup).unwrap();
+        store
+            .with_data_base("epic7-base", |p| {
+                assert!(p.join("app/f").exists());
+                Ok(())
+            })
+            .unwrap();
+        assert!(backup.symlink_metadata().is_err());
+
+        // Deletion waits until the callback returns.
+        let deleted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        store
+            .with_data_base("epic7-base", |p| {
+                let paths = fx.paths.clone();
+                let flag = deleted.clone();
+                let worker = std::thread::spawn(move || {
+                    TemplateStore::new(paths).delete("epic7-base").unwrap();
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                });
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                assert!(!deleted.load(std::sync::atomic::Ordering::SeqCst));
+                assert!(p.join("app/f").exists());
+                // Hand the worker over to the outer scope through the result.
+                Ok(worker)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(deleted.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(dir.symlink_metadata().is_err());
+        assert!(store.with_data_base("epic7-base", |_| Ok(())).is_err());
     }
 }

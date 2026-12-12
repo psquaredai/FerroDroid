@@ -193,6 +193,9 @@ impl InstanceStore {
         Ok(cloned)
     }
 
+    /// Deletes an instance. The directory is first renamed to a hidden name, so an
+    /// interrupted or failed removal never leaves a half-deleted instance that still lists
+    /// or boots with part of its private data.
     pub fn delete(&self, id: &str) -> Result<()> {
         validate_id(id)?;
         let dir = self.paths.instance_dir(id);
@@ -206,22 +209,34 @@ impl InstanceStore {
                 dir.display()
             );
         }
-        fs::remove_dir_all(&dir)
-            .with_context(|| format!("failed to remove instance directory {}", dir.display()))
+        let doomed = {
+            let _lock = self.lock_instances()?;
+            let doomed = self
+                .paths
+                .instances_dir()
+                .join(format!(".{id}.deleting-{}", unique_suffix()));
+            fs::rename(&dir, &doomed).with_context(|| {
+                format!(
+                    "failed to remove instance directory {}; it was left unchanged",
+                    dir.display()
+                )
+            })?;
+            sync_dir(&self.paths.instances_dir());
+            doomed
+        };
+        fs::remove_dir_all(&doomed).with_context(|| {
+            format!(
+                "instance `{id}` was removed, but deleting its files at {} failed",
+                doomed.display()
+            )
+        })
     }
 
     /// Takes an exclusive advisory lock (`flock`) on the instances directory. It serializes
     /// slot selection and publication across threads and processes and is released when the
     /// returned handle is dropped.
     fn lock_instances(&self) -> Result<fs::File> {
-        let dir = self.paths.instances_dir();
-        fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
-        let handle =
-            fs::File::open(&dir).with_context(|| format!("failed to open {}", dir.display()))?;
-        handle
-            .lock()
-            .with_context(|| format!("failed to lock {}", dir.display()))?;
-        Ok(handle)
+        lock_dir(&self.paths.instances_dir())
     }
 
     /// Maps a path of the instance layout of `id` into the directory `root`.
@@ -257,7 +272,7 @@ impl InstanceStore {
 
 /// Replaces `path` with `contents` via a synced temporary file in the same directory and a
 /// rename, so readers see either the old or the new file, never a partial write.
-fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
+pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
@@ -287,6 +302,55 @@ fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         tracing::warn!("failed to sync directory {}: {err}", parent.display());
     }
     Ok(())
+}
+
+/// Takes an exclusive advisory lock (`flock`) on `dir`, creating it first. The lock is
+/// released when the returned handle is dropped or the process exits.
+pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File> {
+    fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let handle =
+        fs::File::open(dir).with_context(|| format!("failed to open {}", dir.display()))?;
+    handle
+        .lock()
+        .with_context(|| format!("failed to lock {}", dir.display()))?;
+    Ok(handle)
+}
+
+/// Persists renames inside `dir`. A failure is logged: the rename itself already happened.
+pub(crate) fn sync_dir(dir: &Path) {
+    if let Err(err) = fs::File::open(dir).and_then(|handle| handle.sync_all()) {
+        tracing::warn!("failed to sync directory {}: {err}", dir.display());
+    }
+}
+
+/// Flushes the whole filesystem that contains `path` (`sync -f`, i.e. `syncfs`). Used before
+/// a freshly copied tree replaces the previous version, so a power loss cannot leave a
+/// published but truncated copy behind.
+pub(crate) fn sync_filesystem(path: &Path) -> Result<()> {
+    let status = std::process::Command::new("sync")
+        .arg("-f")
+        .arg("--")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .context("failed to invoke `sync -f`")?;
+    if !status.success() {
+        bail!("flushing {} to disk failed ({status})", path.display());
+    }
+    Ok(())
+}
+
+/// Returns `true` when a test armed the named crash point on the current thread. The caller
+/// then stops immediately, without any cleanup, to leave the on-disk state of a killed
+/// process behind. Always `false` outside tests.
+#[cfg(test)]
+pub(crate) fn crashpoint(name: &str) -> bool {
+    test_support::CRASH_AT.with(|armed| armed.borrow().as_deref() == Some(name))
+}
+
+#[cfg(not(test))]
+pub(crate) fn crashpoint(_name: &str) -> bool {
+    false
 }
 
 /// Validates an identifier that is used as a single directory name below the data root
@@ -438,9 +502,28 @@ pub(crate) fn copy_tree_reflink(src: &Path, dst: &Path) -> Result<()> {
 pub(crate) mod test_support {
     use super::unique_suffix;
     use ferrodroid_core::FerroPaths;
+    use std::cell::RefCell;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+
+    thread_local! {
+        pub(super) static CRASH_AT: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// Arms the crash point `name` on this thread until the returned guard is dropped.
+    pub(crate) fn arm_crash(name: &str) -> CrashGuard {
+        CRASH_AT.with(|armed| *armed.borrow_mut() = Some(name.to_string()));
+        CrashGuard
+    }
+
+    pub(crate) struct CrashGuard;
+
+    impl Drop for CrashGuard {
+        fn drop(&mut self) {
+            CRASH_AT.with(|armed| *armed.borrow_mut() = None);
+        }
+    }
 
     /// Temporary data/runtime root that is removed on drop.
     pub(crate) struct Fixture {
@@ -658,6 +741,39 @@ mod tests {
 
         assert!(store.delete("linked").is_err());
         assert!(outside.join("keep").exists());
+    }
+
+    #[test]
+    fn failed_delete_never_leaves_a_half_deleted_instance_visible() {
+        use std::os::unix::fs::PermissionsExt;
+        let fx = Fixture::new("inst-del-partial");
+        let (store, src) = store_with_source(&fx);
+        let keep = store
+            .create("Keep", "img", DevicePreset::RogPhone8)
+            .unwrap();
+        // A directory whose entries cannot be removed makes `remove_dir_all` fail halfway.
+        let locked = fx
+            .paths
+            .instance_data_dir(&src.id)
+            .join("data/com.example.game");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+        let result = store.delete(&src.id);
+        if fs::remove_file(locked.join("save.db")).is_ok() {
+            eprintln!("skipping: privileges bypass directory permissions");
+            return;
+        }
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("deleting its files"), "{err:#}");
+        // The instance is gone as a whole; the other guest is untouched.
+        assert!(store.load(&src.id).is_err());
+        let ids: Vec<_> = store.list().unwrap().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![keep.id.clone()]);
+        assert!(
+            fx.paths
+                .instance_dir(&keep.id)
+                .join("instance.toml")
+                .exists()
+        );
     }
 
     #[test]
