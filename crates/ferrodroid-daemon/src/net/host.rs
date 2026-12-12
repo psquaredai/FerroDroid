@@ -41,6 +41,8 @@ impl NetHost for SystemHost {
     fn run(&mut self, program: &str, args: &[&str]) -> io::Result<CmdOutput> {
         let output = Command::new(program)
             .args(args)
+            // Setup and cleanup distinguish missing links/rules from command failures.
+            .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .output()?;
         Ok(CmdOutput {
