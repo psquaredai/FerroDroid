@@ -1488,12 +1488,11 @@ fn spawn_android_init(
                 }
                 Ok(ForkResult::Child) => {
                     drop(pid_write);
-                    if let Err(err) = container_child_exec(spec) {
-                        let message = format!("{err:#}");
-                        let _ = nix::unistd::write(&status_write, message.as_bytes());
-                        unsafe { libc::_exit(102) };
-                    }
-                    unsafe { libc::_exit(0) };
+                    // A successful exec replaces this process and closes the status pipe.
+                    let Err(err) = container_child_exec(spec);
+                    let message = format!("{err:#}");
+                    let _ = nix::unistd::write(&status_write, message.as_bytes());
+                    unsafe { libc::_exit(102) };
                 }
                 Err(_) => unsafe { libc::_exit(103) },
             }
@@ -1592,7 +1591,7 @@ fn read_to_end_limited(fd: &OwnedFd, out: &mut Vec<u8>, deadline: Instant) -> io
     }
 }
 
-fn container_child_exec(spec: &ContainerSpawnSpec) -> Result<()> {
+fn container_child_exec(spec: &ContainerSpawnSpec) -> Result<std::convert::Infallible> {
     // Prevent mount propagation back to host.
     mount(
         None::<&str>,
@@ -1827,8 +1826,7 @@ fn container_child_exec(spec: &ContainerSpawnSpec) -> Result<()> {
         CString::new("WAYLAND_DISPLAY=wayland-0")?,
     ];
 
-    nix::unistd::execve(&init_path, &argv, &envp)?;
-    Ok(())
+    nix::unistd::execve(&init_path, &argv, &envp).context("failed to execute Android /init")
 }
 
 fn bind_file(src: &Path, dst: &Path) -> Result<()> {

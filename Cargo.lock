@@ -878,7 +878,6 @@ dependencies = [
  "async-trait",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "toml",
  "uuid",
 ]
@@ -917,9 +916,7 @@ dependencies = [
 name = "ferrodroid-input"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "serde",
- "toml",
 ]
 
 [[package]]
