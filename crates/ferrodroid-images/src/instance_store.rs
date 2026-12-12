@@ -308,6 +308,12 @@ pub(crate) fn write_file_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 /// released when the returned handle is dropped or the process exits.
 pub(crate) fn lock_dir(dir: &Path) -> Result<fs::File> {
     fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    if !dir.symlink_metadata()?.is_dir() {
+        bail!(
+            "refusing to lock a linked storage directory {}",
+            dir.display()
+        );
+    }
     let handle =
         fs::File::open(dir).with_context(|| format!("failed to open {}", dir.display()))?;
     handle

@@ -2279,6 +2279,46 @@ mod tests {
     }
 
     #[test]
+    fn cross_device_rebase_keeps_the_original_file() {
+        use std::os::unix::fs::MetadataExt;
+        let fx = Fixture::new("trash-device");
+        let shm = Path::new("/dev/shm");
+        if !shm.is_dir()
+            || fs::metadata(shm).unwrap().dev() == fs::metadata(&fx.root).unwrap().dev()
+        {
+            return; // No second filesystem on this test host.
+        }
+        let Ok(dest) = StagingDir::create(shm, "ferrodroid-test") else {
+            return; // Some CI containers mount /dev/shm read-only.
+        };
+        let path = fx.root.join("asset.obb");
+        fs::write(&path, "original").unwrap();
+        let mut trash = Trash::new(dest.path().to_owned());
+        let err = trash.discard(&path).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::CrossesDevices
+        );
+        trash.finish();
+        assert_eq!(fs::read_to_string(path).unwrap(), "original");
+    }
+
+    #[test]
+    fn recovery_refuses_a_linked_templates_root() {
+        let fx = Fixture::new("linked-templates");
+        fake_template(&fx, "base", &["app"]);
+        let dir = fx.paths.templates_dir();
+        fs::rename(dir.join("base"), dir.join(".base.old-1")).unwrap();
+        let elsewhere = fx.root.join("elsewhere");
+        fs::rename(&dir, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        let store = TemplateStore::new(fx.paths.clone());
+        assert!(store.with_data_base("base", |_| Ok(())).is_err());
+        assert!(elsewhere.join(".base.old-1/data-base/app/f").is_file());
+        assert!(!elsewhere.join("base").exists());
+    }
+
+    #[test]
     fn symlinked_templates_and_previous_versions_are_never_followed() {
         let fx = Fixture::new("tpl-links");
         let store = TemplateStore::new(fx.paths.clone());

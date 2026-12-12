@@ -4,7 +4,7 @@ use ferrodroid_core::{
     BackendKind, EmulatorBackend, FerroPaths, InstanceConfig, InstanceMetrics, InstanceState,
     InstanceStatus, ResourceLimits, validation,
 };
-use ferrodroid_images::ImageStore;
+use ferrodroid_images::{ImageStore, TemplateStore};
 use nix::errno::Errno;
 use nix::fcntl::OFlag;
 use nix::mount::{MntFlags, MsFlags, mount, umount2};
@@ -1088,12 +1088,18 @@ impl Inner {
         // Choose either Game-Template layered OverlayFS `/data` OR standalone `/data`.
         let data_dir = if let Some(template) = &config.data_template {
             let merged = self.paths.instance_data_merged(id);
-            self.host.mount_layered_data(
-                &self.paths.template_data_base(template),
-                &self.paths.instance_data_upper(id),
-                &self.paths.instance_data_work(id),
-                &merged,
-            )?;
+            // Direct starts may be the first store access after an interrupted capture.
+            // Keep the template stable from recovery through mounting the lower layer.
+            TemplateStore::new(self.paths.clone())
+                .with_data_base(template, |base| {
+                    self.host.mount_layered_data(
+                        base,
+                        &self.paths.instance_data_upper(id),
+                        &self.paths.instance_data_work(id),
+                        &merged,
+                    )
+                })
+                .with_context(|| format!("cannot prepare template `{template}` for `{id}`"))?;
             self.record(id, generation, |r| r.layered_data = Some(merged.clone()));
             merged
         } else {
@@ -2210,7 +2216,14 @@ mod tests {
             Ok(("/img/system.img".into(), "/img/vendor.img".into()))
         }
 
-        fn mount_layered_data(&self, _b: &Path, _u: &Path, _w: &Path, merged: &Path) -> Result<()> {
+        fn mount_layered_data(
+            &self,
+            base: &Path,
+            _u: &Path,
+            _w: &Path,
+            merged: &Path,
+        ) -> Result<()> {
+            assert!(base.is_dir() && base.ends_with("tpl/data-base"));
             self.check("data")?;
             self.st().mounts.insert(merged.to_path_buf());
             Ok(())
@@ -2500,6 +2513,25 @@ mod tests {
     }
 
     impl Fixture {
+        fn install_template(&self) -> PathBuf {
+            let dir = self.root.join("data/templates/tpl");
+            std::fs::create_dir_all(dir.join("data-base")).unwrap();
+            // The on-disk manifest path is deliberately stale. Only the store layout is authoritative.
+            std::fs::write(
+                dir.join("template.toml"),
+                r#"
+                name = "tpl"
+                description = "temporary test template"
+                source_instance = "master"
+                base_image = "test-image"
+                sanitized_identity = true
+                data_base = "/unused/old/location"
+            "#,
+            )
+            .unwrap();
+            dir
+        }
+
         /// Simulates a daemon restart: the old daemon run ends, a new one starts on the same
         /// host state and directories with an empty registry.
         fn restart(&mut self) {
@@ -2630,8 +2662,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_boot_recovers_an_interrupted_template_swap() {
+        let fx = fixture("recover-template");
+        let dir = fx.install_template();
+        let backup = dir.with_file_name(".tpl.old-interrupted");
+        std::fs::rename(&dir, &backup).unwrap();
+        let mut cfg = config("guest", 4);
+        cfg.data_template = Some("tpl".into());
+        fx.backend.start(&cfg, None).await.unwrap();
+        assert!(dir.join("data-base").is_dir());
+        assert!(!backup.exists());
+        fx.backend.stop("guest", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn direct_boot_refuses_ambiguous_template_and_releases_slot() {
+        let fx = fixture("ambiguous-template");
+        let dir = fx.root.join("data/templates/tpl");
+        for suffix in ["first", "second"] {
+            fx.install_template();
+            std::fs::rename(&dir, dir.with_file_name(format!(".tpl.old-{suffix}"))).unwrap();
+        }
+        let mut cfg = config("guest", 4);
+        cfg.data_template = Some("tpl".into());
+        let error = fx.backend.start(&cfg, None).await.unwrap_err();
+        assert!(format!("{error:#}").contains("cannot prepare template"));
+        assert!(!dir.exists());
+        assert!(!fx.record_path("guest").exists());
+        fx.host.assert_baseline();
+        fx.backend.start(&config("other", 4), None).await.unwrap();
+        fx.backend.stop("other", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
     async fn start_then_stop_returns_host_to_baseline() {
         let fx = fixture("basic");
+        fx.install_template();
         let mut cfg = config("alpha", 3);
         cfg.data_template = Some("tpl".into());
         let dir = crate::socket::tests::TestDir::new("display");
@@ -2739,6 +2807,7 @@ mod tests {
             "orphan", "image", "data", "rootfs", "binderfs", "cgroup", "spawn",
         ] {
             let fx = fixture("rollback");
+            fx.install_template();
             fx.host.fail(step);
             let mut cfg = config("boot", 9);
             cfg.data_template = Some("tpl".into());
@@ -3095,6 +3164,7 @@ mod tests {
     #[tokio::test]
     async fn closed_log_stream_does_not_break_start_or_stop() {
         let fx = fixture("closed-log");
+        fx.install_template();
         let _log = tracing::subscriber::set_default(crate::log_subscriber(
             crate::tests::closed_log_pipe(),
             tracing_subscriber::EnvFilter::new("trace"),
@@ -3214,6 +3284,7 @@ mod tests {
     #[tokio::test]
     async fn restart_with_live_guest_blocks_conflicting_operations() {
         let mut fx = fixture("restart-live");
+        fx.install_template();
         let mut cfg = config("survivor", 3);
         cfg.data_template = Some("tpl".into());
         let before = fx.backend.start(&cfg, None).await.unwrap();
