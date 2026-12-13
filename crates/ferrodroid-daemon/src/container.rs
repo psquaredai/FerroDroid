@@ -1,3 +1,4 @@
+use crate::admission::{HostMemory, boot_mib};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
 use ferrodroid_core::backend::MemorySource;
@@ -168,6 +169,7 @@ struct ContainerSpawnSpec {
 /// `LinuxHost`; tests substitute simulated resources.
 trait ContainerHost: Send + Sync + 'static {
     fn check_privileges(&self) -> Result<()>;
+    fn host_memory(&self) -> Result<HostMemory>;
     fn ensure_not_orphaned(&self, instance_id: &str) -> Result<()>;
     fn resolve_image(&self, image_name: &str) -> Result<(PathBuf, PathBuf)>;
     fn mount_layered_data(
@@ -230,6 +232,10 @@ impl LinuxHost {
 }
 
 impl ContainerHost for LinuxHost {
+    fn host_memory(&self) -> Result<HostMemory> {
+        HostMemory::read(&self.proc_root)
+    }
+
     fn check_privileges(&self) -> Result<()> {
         if !nix::unistd::geteuid().is_root() {
             bail!(
@@ -546,6 +552,7 @@ struct Resources {
 #[derive(Debug, Clone)]
 struct Entry {
     config: InstanceConfig,
+    reserved_at: Instant,
     generation: u64,
     phase: Phase,
     resources: Resources,
@@ -1006,7 +1013,12 @@ impl Inner {
     }
 
     /// Atomically claims the instance ID and its network slot.
-    fn reserve(&self, config: &InstanceConfig, wayland_socket: Option<&str>) -> Result<u64> {
+    fn reserve(
+        &self,
+        config: &InstanceConfig,
+        wayland_socket: Option<&str>,
+        memory: HostMemory,
+    ) -> Result<u64> {
         let mut registry = lock(&self.registry);
         if let Some(existing) = registry.get(&config.id) {
             if existing.phase == Phase::Failed {
@@ -1043,11 +1055,25 @@ impl Inner {
             );
         }
 
+        // A start RPC returns before Android has finished booting. Cover clustered
+        // launches as well as requests arriving concurrently from separate clients.
+        let now = Instant::now();
+        let pending = registry
+            .values()
+            .filter(|e| {
+                e.phase == Phase::Starting
+                    || (e.phase == Phase::Running
+                        && now.duration_since(e.reserved_at) < Duration::from_secs(15))
+            })
+            .map(|e| boot_mib(&e.config.resources))
+            .sum();
+        memory.check(&config.resources, pending)?;
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         registry.insert(
             config.id.clone(),
             Entry {
                 config: config.clone(),
+                reserved_at: now,
                 generation,
                 phase: Phase::Starting,
                 resources: Resources::default(),
@@ -1071,11 +1097,17 @@ impl Inner {
         let _op = self.lock_op(&id).await;
         let inner = Arc::clone(&self);
         let checked = config.clone();
-        tokio::task::spawn_blocking(move || inner.check_leftovers(&checked))
-            .await
-            .map_err(|err| anyhow!("leftover check failed: {err}"))??;
-        let generation =
-            self.reserve(&config, desktop.as_ref().map(|d| d.display_name.as_str()))?;
+        let memory = tokio::task::spawn_blocking(move || {
+            inner.check_leftovers(&checked)?;
+            inner.host.host_memory()
+        })
+        .await
+        .map_err(|err| anyhow!("guest startup checks failed: {err}"))??;
+        let generation = self.reserve(
+            &config,
+            desktop.as_ref().map(|d| d.display_name.as_str()),
+            memory,
+        )?;
         let _phase = self.phase_guard(&id, generation);
 
         let worker = Arc::clone(&self);
@@ -1673,6 +1705,7 @@ impl Inner {
                         pid: snap.process.filter(|_| alive).map(|p| p.pid),
                         current_fps: 0.0,
                         coverage: report.map(Box::new),
+                        protection: None,
                     },
                 }
             })
@@ -2301,6 +2334,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeState {
+        available_mib: Option<u64>,
         fail: HashSet<&'static str>,
         mounts: HashSet<PathBuf>,
         cgroups: HashSet<String>,
@@ -2414,6 +2448,14 @@ mod tests {
     }
 
     impl ContainerHost for FakeHost {
+        fn host_memory(&self) -> Result<HostMemory> {
+            let available = self.st().available_mib.unwrap_or(65536);
+            HostMemory::parse(&format!(
+                "MemTotal: 67108864 kB\nMemAvailable: {} kB",
+                available * 1024
+            ))
+        }
+
         fn check_privileges(&self) -> Result<()> {
             Ok(())
         }
@@ -2989,6 +3031,30 @@ mod tests {
         fx.host.assert_baseline();
         fx.backend.start(&config("other", 4), None).await.unwrap();
         fx.backend.stop("other", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn low_memory_blocks_before_mounts_and_does_not_prevent_stop() {
+        let fx = fixture("admission");
+        let first = config("alpha", 3);
+        let second = config("beta", 4);
+        fx.host.st().available_mib = Some(4095);
+        let err = fx.backend.start(&first, None).await.unwrap_err();
+        assert!(err.to_string().contains("Low host memory"));
+        assert_eq!(fx.host.st().spawns, 0);
+        fx.host.assert_baseline();
+        fx.host.st().available_mib = Some(4096);
+        fx.backend.start(&first, None).await.unwrap();
+        let err = fx.backend.start(&second, None).await.unwrap_err();
+        assert!(err.to_string().contains("2048 MiB for recent launches"));
+        assert_eq!(fx.host.st().spawns, 1);
+        fx.host.st().available_mib = Some(0);
+        fx.backend.stop("alpha", false).await.unwrap();
+        fx.host.assert_baseline();
+        fx.host.st().available_mib = Some(4096);
+        fx.backend.start(&second, None).await.unwrap();
+        fx.backend.stop("beta", false).await.unwrap();
         fx.host.assert_baseline();
     }
 

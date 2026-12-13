@@ -39,6 +39,24 @@ pub struct InstanceMetrics {
     /// Absent for guests that are not running and from older daemons.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<Box<ResourceCoverage>>,
+    /// A daemon decision for this running generation. Older daemons omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<Box<ProtectionStatus>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectionState {
+    Warning,
+    Paused,
+    PauseFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectionStatus {
+    pub state: ProtectionState,
+    /// A short, user-facing explanation of the observation and action taken.
+    pub message: String,
 }
 
 /// Where `InstanceMetrics::memory_current_bytes` comes from.
@@ -156,6 +174,21 @@ pub trait EmulatorBackend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protection_is_optional_and_round_trips() {
+        let metrics = InstanceMetrics {
+            protection: Some(Box::new(ProtectionStatus {
+                state: ProtectionState::PauseFailed,
+                message: "Incomplete process coverage".into(),
+            })),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(json["protection"]["state"], "pause_failed");
+        let decoded: InstanceMetrics = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.protection, metrics.protection);
+    }
 
     #[test]
     fn metrics_without_coverage_keep_the_old_wire_format() {

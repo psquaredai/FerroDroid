@@ -1,4 +1,5 @@
 mod access;
+mod admission;
 mod binderfs;
 mod cgroups;
 mod container;
