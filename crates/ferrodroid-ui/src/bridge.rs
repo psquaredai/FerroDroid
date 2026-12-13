@@ -527,7 +527,11 @@ fn handle_action(
         }
         UiAction::SaveInstanceConfig(cfg) => {
             let store = InstanceStore::new(paths.clone());
-            match store.save(&cfg) {
+            let saved = store.load(&cfg.id).and_then(|stored| {
+                guard::guard_instance_edit(paths, &paths.daemon_socket(), &stored, &cfg)?;
+                store.save(&cfg)
+            });
+            match saved {
                 Ok(()) => set_banner(
                     state,
                     false,

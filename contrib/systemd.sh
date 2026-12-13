@@ -9,18 +9,67 @@ case "$mode" in
     *) echo "Usage: bash contrib/systemd.sh [check|install|remove]" >&2; exit 2 ;;
 esac
 die() { printf '%s\n' "$*" >&2; exit 1; }
+
+# Disposable fixture mode for contrib/systemd-test.sh: every host path moves below the
+# test root, and sudo, systemctl and systemd-analyze must be fakes from its bin directory.
+test_root=${FERRODROID_SYSTEMD_TEST_ROOT:-}
+if [[ -n $test_root ]]; then
+    [[ $test_root = /* && -d $test_root ]] || die "FERRODROID_SYSTEMD_TEST_ROOT must be an existing absolute directory."
+    for tool in sudo systemctl systemd-analyze; do
+        [[ $(command -v "$tool") == "$test_root/bin/$tool" ]] || die "Test mode needs a fake $tool in $test_root/bin."
+    done
+fi
+
 (( EUID != 0 )) || die "Run this script as the desktop user, without sudo."
-[[ -d /run/systemd/system ]] || die "systemd is not running."
-unit_dir=/etc/systemd/system
-program=/usr/local/libexec/ferrodroidd
+[[ -d $test_root/run/systemd/system ]] || die "systemd is not running."
+unit_dir=$test_root/etc/systemd/system
+# The units always name the real paths; only the files written here move in test mode.
+unit_program=/usr/local/libexec/ferrodroidd
+program=$test_root$unit_program
 service=ferrodroidd.service
 socket=ferrodroidd.socket
-endpoint=/run/ferrodroid/daemon.sock
+endpoint=$test_root/run/ferrodroid/daemon.sock
+records=$test_root/run/ferrodroid/lifecycle
+guest_cgroups=$test_root/sys/fs/cgroup/ferrodroid
 marker='# Managed by FerroDroid (contrib/systemd.sh)'
 data=${FERRODROID_DATA:-${XDG_DATA_HOME:-"$HOME/.local/share"}/ferrodroid}
 [[ ${FERRODROID_RUNTIME:-/run/ferrodroid} == /run/ferrodroid ]] || die "Use the default runtime directory for the system service."
 [[ $data = /* && $data != / && $data != *[[:cntrl:]]* && $data != *'%'* && $data != *'"'* && $data != *'\'* ]] ||
     die "Use an absolute data directory without control characters, quotes, backslashes or percent signs."
+
+# Succeeds when a guest cgroup may still hold processes. Unreadable state counts as running.
+guests_running() {
+    [[ -d ${guest_cgroups%/*} && -x ${guest_cgroups%/*} && ! -L $guest_cgroups ]] || return 0
+    [[ -e $guest_cgroups ]] || return 1
+    # cgroup v2 reports the entire subtree, including Android-created child groups.
+    grep -qsx 'populated 0' "$guest_cgroups/cgroup.events" || return 0
+    return 1
+}
+
+# Root owns this private directory. Only a successful, empty listing proves it is empty.
+records_remain() {
+    local first runtime=${records%/*}
+    [[ -x ${runtime%/*} && ! -L $runtime && ! -L $records ]] || return 0
+    [[ -e $runtime ]] || return 1
+    [[ -d $runtime && -x $runtime ]] || return 0
+    [[ -e $records ]] || return 1
+    [[ -d $records ]] || return 0
+    first=$(sudo find "$records" -mindepth 1 -maxdepth 1 -print -quit) || return 0
+    [[ -n $first ]]
+}
+
+require_stopped() {
+    local unit state
+    for unit in "$socket" "$service"; do
+        state=$(systemctl show -p ActiveState --value "$unit") || die "Cannot check $unit."
+        case $state in
+            inactive|failed) ;;
+            *) die "$unit is not stopped. Stop all guests, the socket and the service first." ;;
+        esac
+    done
+}
+
+guest_advice="Save your progress, stop all guests normally and run the removal again. If guests of an earlier engine run remain, reboot first. Android data is kept."
 
 if [[ $mode == remove ]]; then
     for unit in "$socket" "$service"; do
@@ -28,16 +77,28 @@ if [[ $mode == remove ]]; then
             die "Refusing to remove an unmanaged unit: $unit"
     done
     grep -Fxq "SocketUser=$EUID" "$unit_dir/$socket" || die "The socket belongs to a different user."
-    systemctl is-active --quiet "$service" && die "The engine is active. Stop all guests and the service first."
-    echo "Entfernt den FerroDroid-Dienst und die installierte Engine. Android-Daten bleiben erhalten."
-    echo "Bitte gib dein sudo-Passwort direkt hier in Alacritty ein."
-    sudo systemctl disable --now "$socket"
+    require_stopped
+    guests_running && die "Android guests may still be running. $guest_advice"
+    echo "Removes the FerroDroid service and the installed engine. Android data is kept."
+    echo "Enter your sudo password directly in this terminal."
+    sudo -v
+    # Check again after authentication: a client may have started the engine meanwhile.
+    require_stopped
+    guests_running && die "Android guests may still be running. $guest_advice"
+    records_remain && die "Guests of an earlier engine run may still be running (their ownership records remain). $guest_advice"
+    # Never stop an engine that started during the checks.
+    sudo systemctl disable "$socket"
+    require_stopped
     sudo rm -- "$unit_dir/$socket" "$unit_dir/$service" "$program"
     sudo systemctl daemon-reload
     exit 0
 fi
 
-binary="$PWD/target/release/ferrodroidd"
+if [[ -n $test_root ]]; then
+    binary=$test_root/build/ferrodroidd
+else
+    binary=$PWD/target/release/ferrodroidd
+fi
 [[ -x $binary ]] || die "Build with cargo build --release --workspace --locked first."
 "$binary" --help | grep -q -- '--systemd-socket' || die "Rebuild the daemon with socket activation support."
 temp=$(mktemp -d)
@@ -57,7 +118,7 @@ mkdir "$temp/check"
 cp "$temp/$socket" "$temp/check/"
 # Verify the units against a staged executable even before the first installation.
 install -m 0755 "$binary" "$temp/ferrodroidd"
-sed "s|^ExecStart=:$program |ExecStart=:$temp/ferrodroidd |" "$temp/$service" > "$temp/check/$service"
+sed "s|^ExecStart=:$unit_program |ExecStart=:$temp/ferrodroidd |" "$temp/$service" > "$temp/check/$service"
 systemd-analyze verify --man=no "$temp/check/$socket" "$temp/check/$service"
 printf 'FerroDroid  ·  UID %s  ·  %s\n' "$EUID" "$data"
 [[ $mode == check ]] && exit 0
@@ -73,11 +134,11 @@ mkdir -p -- "$data"/{images,overlays,templates,instances}
 [[ -O $data ]] || die "The data directory must belong to your desktop user."
 if [[ -e $endpoint || -L $endpoint ]]; then
     [[ -S $endpoint && ! -L $endpoint && -O $endpoint ]] || die "Unexpected daemon socket owner or type."
-    echo "Der bisherige Daemon bleibt aktiv. Die Umstellung erfolgt beim nächsten Systemstart."
+    echo "The running engine stays active. The service takes over after the next reboot."
 fi
-echo "Installiert die Engine und zwei systemd-Units als root. Nur dein Konto und root erhalten Zugriff."
-echo "Aktiviert den privaten Socket für den automatischen Start bei Bedarf. Keine Änderung an sudoers."
-echo "Bitte gib dein sudo-Passwort direkt hier in Alacritty ein. Abbrechen mit Strg+C."
+echo "Installs the engine and two systemd units as root. Only your account and root get access."
+echo "Enables the private socket so the engine starts on demand. sudoers stays unchanged."
+echo "Enter your sudo password directly in this terminal. Press Ctrl+C to cancel."
 sudo install -D -o root -g root -m 0755 "$temp/ferrodroidd" "$program"
 sudo install -o root -g root -m 0644 "$temp/$service" "$temp/$socket" "$unit_dir/"
 sudo systemctl daemon-reload
@@ -87,4 +148,4 @@ if [[ ! -e $endpoint && ! -L $endpoint ]]; then
     systemctl is-active --quiet "$socket"
 fi
 systemctl is-enabled "$socket"
-echo "FerroDroid wurde eingerichtet."
+echo "FerroDroid is set up."

@@ -177,6 +177,8 @@ See the [roadmap](ROADMAP.md) for alpha blockers, playtests and planned features
 2. Save progress in any responsive guest. Stop the guests the current engine still controls. Leave guest files, templates and ownership records intact.
 3. When you can safely restart the host, reboot and check the guest status again. The default runtime directory is temporary. If recovery is still required, keep the data intact and report the redacted status and engine logs.
 
+If the engine is offline, FerroDroid checks for ownership records, populated guest cgroups and mounted storage before changing a guest's storage or replacing a template. If a check fails or the engine gives an ambiguous answer, start the engine under the intended account and check the guest status before retrying. Keep the private lifecycle directory intact.
+
 Guests started by older builds may have no ownership record. Check that all guests have stopped before upgrading the installed daemon.
 
 ## How it fits together

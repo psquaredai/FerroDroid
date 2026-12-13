@@ -57,6 +57,7 @@ pub async fn run_rpc_server(
     let listener = UnixListener::from_std(std_listener)?;
 
     let limits = ServerLimits::default();
+    let records = crate::recovery::RecordStore::new(&paths.runtime_dir);
     let backend = LinuxContainerBackend::new(paths);
     // Guests of an earlier run are never adopted or killed; operations on them are refused
     // with a recovery procedure until nothing of them remains.
@@ -81,6 +82,12 @@ pub async fn run_rpc_server(
             result
         }
     };
+    if result.is_ok()
+        && Arc::try_unwrap(ctx).is_ok()
+        && let Err(err) = records.remove_empty_dir()
+    {
+        warn!(%err, "could not remove empty lifecycle directory");
+    }
     drop(bound);
     result
 }

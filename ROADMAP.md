@@ -10,7 +10,8 @@
 - [ ] **Verify recovery on a disposable host.** Restart the systemd service during a guest session. Check ownership records, reported state and the recovery procedure. Test older guests without records.
 - [x] **Track network ownership in simulated tests.** Roll back failed setup, protect other guests and preserve foreign links, firewall rules and DHCP services.
 - [ ] **Verify host cleanup.** Compare mounts, cgroups, interfaces, forwarding, firewall rules and DHCP before launch and after a failed boot or final stop. Test iptables-legacy and nft, simultaneous services and a daemon crash.
-- [ ] **Check privileged access.** Test PolicyKit and systemd activation with the intended user and a second account. Verify socket permissions, Wayland and audio access, reboot, upgrade and removal. Block offline storage changes when guest state is uncertain.
+- [x] **Guard offline storage and service removal in tests.** Refuse changes when ownership or guest state cannot be checked. Test socket permissions and simulate installer failures without root.
+- [ ] **Check privileged access.** Test PolicyKit and systemd activation with the intended user and a second account. Verify socket permissions, Wayland and audio access, reboot, upgrade and removal. Confirm that offline checks work with records owned by root.
 - [ ] **Verify downloads.** Check images and translation packages against trusted digests before extraction. A corrupt or interrupted download must leave the working installation intact.
 - [ ] **Check resource limits.** Track Android processes that move outside the guest cgroup. Verify CPU and memory accounting, freeze and thaw against the full guest process list.
 
@@ -41,6 +42,7 @@ cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo build --release --workspace --locked
+bash contrib/systemd-test.sh
 bash contrib/systemd.sh check
 ```
 

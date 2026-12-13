@@ -102,6 +102,25 @@ impl RecordStore {
         }
     }
 
+    /// An offline desktop client cannot inspect our private directory. Only rmdir
+    /// can confirm and remove an empty directory without risking a pending record.
+    pub fn remove_empty_dir(&self) -> io::Result<()> {
+        if self.check_dir() == Ok(true) {
+            match fs::remove_dir(&self.dir) {
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
+                    ) =>
+                {
+                    return Err(e);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     pub fn path(&self, id: &str) -> PathBuf {
         self.dir.join(format!("{id}{RECORD_SUFFIX}"))
     }
@@ -611,6 +630,22 @@ mod tests {
                 .collect();
             fs::write(&self.roots.mountinfo, table).unwrap();
         }
+    }
+
+    #[test]
+    fn orderly_shutdown_only_removes_empty_record_directories() {
+        let dir = TestDir::new("orderly");
+        let store = RecordStore::new(&dir.0);
+        store.remove_empty_dir().unwrap();
+        fs::create_dir(&store.dir).unwrap();
+        fs::set_permissions(&store.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let pending = store.dir.join(".g1.json.1.0.tmp");
+        fs::write(&pending, b"{").unwrap();
+        store.remove_empty_dir().unwrap();
+        assert!(pending.is_file());
+        fs::remove_file(pending).unwrap();
+        store.remove_empty_dir().unwrap();
+        assert!(!store.dir.exists());
     }
 
     #[test]

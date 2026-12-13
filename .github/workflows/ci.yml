@@ -43,6 +43,9 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Test systemd installer with simulated host tools
+        run: bash contrib/systemd-test.sh
+
       - name: Build workspace
         run: cargo build --workspace --locked
 

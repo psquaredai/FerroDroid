@@ -9,6 +9,10 @@
 //! 4. Otherwise the daemon's own effective UID (root-only access when running as root).
 //!
 //! An unprivileged daemon ignores all of these and only serves its own UID.
+//!
+//! The kernel's overflow UID (normally 65534, `nobody`) is never accepted as the client UID:
+//! peer credentials report every user that is unmapped in the daemon's user namespace, such
+//! as a container's users, as that UID.
 
 use anyhow::{Context, Result, bail};
 use std::ffi::OsStr;
@@ -78,8 +82,38 @@ pub struct AccessInputs<'a> {
     pub sudo_uid: Option<&'a OsStr>,
 }
 
+/// Kernel default of `/proc/sys/kernel/overflowuid`.
+const DEFAULT_OVERFLOW_UID: u32 = 65534;
+const OVERFLOW_UID_PATH: &str = "/proc/sys/kernel/overflowuid";
+
+/// The UID the kernel reports for unmapped users; the default when it cannot be read.
+fn overflow_uid() -> u32 {
+    std::fs::read_to_string(OVERFLOW_UID_PATH)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(DEFAULT_OVERFLOW_UID)
+}
+
 /// Determines the client UID from trusted sources only. See the module docs for the order.
 pub fn resolve_policy(inputs: AccessInputs<'_>) -> Result<AccessPolicy> {
+    resolve_policy_with(inputs, overflow_uid())
+}
+
+fn resolve_policy_with(inputs: AccessInputs<'_>, overflow: u32) -> Result<AccessPolicy> {
+    let policy = select_client(inputs)?;
+    let uid = policy.client_uid();
+    if uid != 0 && (uid == overflow || uid == DEFAULT_OVERFLOW_UID) {
+        bail!(
+            "UID {uid} ({}) cannot control ferrodroidd: the kernel reports users of other user \
+             namespaces, such as containers, as this UID. Grant access to the desktop user's \
+             own UID instead, for example with --allow-user",
+            policy.source()
+        );
+    }
+    Ok(policy)
+}
+
+fn select_client(inputs: AccessInputs<'_>) -> Result<AccessPolicy> {
     if inputs.euid != 0 {
         if let Some(uid) = inputs.explicit_uid
             && uid != inputs.euid
@@ -270,6 +304,56 @@ mod tests {
             });
             assert!(result.is_err(), "SUDO_UID {raw:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn overflow_uid_is_never_a_desktop_identity() {
+        let pkexec = OsStr::new("65534");
+        let denied = [
+            AccessInputs {
+                explicit_uid: Some(65534),
+                ..inputs(0)
+            },
+            AccessInputs {
+                pkexec_uid: Some(pkexec),
+                ..inputs(0)
+            },
+            AccessInputs {
+                sudo_uid: Some(pkexec),
+                ..inputs(0)
+            },
+            inputs(65534),
+        ];
+        for case in denied {
+            let err = resolve_policy_with(case, 65534).unwrap_err();
+            assert!(err.to_string().contains("user namespaces"), "{err}");
+        }
+
+        // A changed overflow UID is honoured, and the default stays reserved.
+        let custom = AccessInputs {
+            explicit_uid: Some(70000),
+            ..inputs(0)
+        };
+        assert!(resolve_policy_with(custom, 70000).is_err());
+        let default = AccessInputs {
+            explicit_uid: Some(65534),
+            ..inputs(0)
+        };
+        assert!(resolve_policy_with(default, 70000).is_err());
+
+        // Ordinary desktop users and root-only access stay allowed.
+        let policy = resolve_policy_with(
+            AccessInputs {
+                explicit_uid: Some(1000),
+                ..inputs(0)
+            },
+            65534,
+        )
+        .unwrap();
+        assert!(policy.permits(1000));
+        assert!(!policy.permits(65534));
+        assert!(!policy.permits(1001));
+        assert_eq!(resolve_policy_with(inputs(0), 0).unwrap().client_uid(), 0);
     }
 
     #[test]

@@ -2,12 +2,17 @@
 //! The rules:
 //! * When `ferrodroidd` answers, its instance list is authoritative: every affected
 //!   instance must be `stopped` (or unknown to the daemon).
-//! * When nothing listens on the daemon socket (missing or stale socket), the daemon is
-//!   offline and no container can be managed. The operation may continue offline.
 //! * When the daemon may be running but its answer cannot be confirmed (permission denied,
-//!   timeout, malformed or error reply), the state is ambiguous and the operation is refused.
+//!   timeout, malformed or error reply), the operation is refused.
+//! * When nothing listens on the daemon socket (missing or stale socket), no daemon manages
+//!   guests, but a guest of an earlier run may still be alive: `ferrodroidd` exits without
+//!   stopping its guests. The operation continues offline only when the host shows no such
+//!   guest: no ownership record below `<runtime_dir>/lifecycle` and no populated guest
+//!   cgroup. Unreadable records block the operation.
 //! * In every case `/proc/self/mountinfo` must not show a mount below, or an OverlayFS layer
 //!   taken from, an affected instance or template directory.
+//!
+//! Blocked operations never suggest killing processes, forcing unmounts or deleting records.
 
 use crate::{
     DaemonRequest, DaemonResponse, FerroPaths, InstanceConfig, InstanceState, InstanceStatus,
@@ -259,17 +264,210 @@ pub fn mounts_referencing(mountinfo: &str, roots: &[PathBuf]) -> Vec<String> {
     hits
 }
 
-fn read_mountinfo() -> Option<String> {
-    fs::read_to_string(MOUNTINFO).ok()
+fn read_mountinfo(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok()
+}
+
+/// Directory of the ownership records that `ferrodroidd` keeps below the runtime directory
+/// for every guest until its resources are confirmed released.
+pub const RECORD_DIR: &str = "lifecycle";
+const RECORD_SUFFIX: &str = ".json";
+const RECORD_TEMP_SUFFIX: &str = ".tmp";
+/// Guest cgroups live in `<cgroup root>/ferrodroid/<instance id>`.
+const GUEST_SLICE: &str = "ferrodroid";
+/// Host interfaces the guard reads. Tests point them at disposable fixtures.
+#[derive(Debug, Clone)]
+pub struct HostRoots {
+    pub mountinfo: PathBuf,
+    pub cgroup_root: PathBuf,
+}
+
+impl HostRoots {
+    pub fn system() -> Self {
+        Self {
+            mountinfo: PathBuf::from(MOUNTINFO),
+            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+        }
+    }
+}
+
+/// Which leftovers of an earlier daemon run block an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftoverScope {
+    /// Only guests of the affected instances.
+    Instances,
+    /// Any guest, because the operation touches data (a template) that any guest may use.
+    Any,
+}
+
+/// What the host shows of guests when `ferrodroidd` gives no authoritative answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Leftovers {
+    /// Confirmed traces of a guest that may still run.
+    pub found: Vec<String>,
+    /// Checks that could not confirm absence.
+    pub uncertain: Vec<String>,
+}
+
+/// Looks for guests an earlier `ferrodroidd` run may have left behind, without changing
+/// anything: ownership records in `records_dir` and populated guest cgroups.
+///
+/// The daemon removes a record only after the guest's processes, mounts and cgroup are gone,
+/// so a record means a guest may still run. The record directory is private to the daemon
+/// user. If it exists but cannot be listed, the guest state is uncertain.
+pub fn find_leftovers(
+    records_dir: &Path,
+    cgroup_root: &Path,
+    ids: &[String],
+    scope: LeftoverScope,
+) -> Leftovers {
+    let mut out = Leftovers::default();
+    let wanted = |id: &str| scope == LeftoverScope::Any || ids.iter().any(|i| i == id);
+
+    match record_ids(records_dir) {
+        Ok(found) => {
+            for id in found.iter().filter(|id| wanted(id.as_str())) {
+                out.found.push(format!(
+                    "instance `{id}` still has an ownership record of an earlier ferrodroidd run"
+                ));
+            }
+        }
+        Err(reason) => out.uncertain.push(reason),
+    }
+
+    let slice = cgroup_root.join(GUEST_SLICE);
+    let candidates: Vec<String> = match scope {
+        LeftoverScope::Instances => ids.to_vec(),
+        LeftoverScope::Any => match fs::read_dir(&slice) {
+            Ok(entries) => {
+                let mut names = Vec::new();
+                for entry in entries {
+                    match entry.and_then(|e| Ok((e.file_type()?, e.file_name()))) {
+                        Ok((kind, name)) if kind.is_dir() => {
+                            names.push(name.to_string_lossy().into_owned());
+                        }
+                        Ok((kind, _)) if kind.is_file() => {}
+                        Ok(_) => out.uncertain.push("unexpected guest cgroup entry".into()),
+                        Err(e) => {
+                            out.uncertain
+                                .push(format!("the guest cgroups cannot be listed ({e})"));
+                        }
+                    }
+                }
+                names.sort();
+                names
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound && cgroup_root.is_dir() => Vec::new(),
+            Err(e) => {
+                out.uncertain
+                    .push(format!("the guest cgroups cannot be listed ({e})"));
+                Vec::new()
+            }
+        },
+    };
+    for id in candidates {
+        match cgroup_populated(cgroup_root, &id) {
+            Some(false) => {}
+            Some(true) => out.found.push(format!(
+                "the cgroup of instance `{id}` still contains processes"
+            )),
+            None => out
+                .uncertain
+                .push(format!("the cgroup of instance `{id}` cannot be checked")),
+        }
+    }
+    out
+}
+
+/// `Some(false)` only when the guest cgroup is confirmed missing or empty.
+fn cgroup_populated(cgroup_root: &Path, id: &str) -> Option<bool> {
+    let dir = cgroup_root.join(GUEST_SLICE).join(id);
+    match fs::symlink_metadata(&dir) {
+        // Missing only counts when the cgroup hierarchy itself is there.
+        Err(e) if e.kind() == ErrorKind::NotFound => cgroup_root.is_dir().then_some(false),
+        Err(_) => None,
+        Ok(meta) if !meta.file_type().is_dir() => None,
+        Ok(_) => {
+            let events = fs::read_to_string(dir.join("cgroup.events")).ok()?;
+            events
+                .lines()
+                .find_map(|line| line.strip_prefix("populated "))
+                .and_then(|value| match value.trim() {
+                    "0" => Some(false),
+                    "1" => Some(true),
+                    _ => None,
+                })
+        }
+    }
+}
+
+/// Instance IDs with an ownership record, including interrupted record writes.
+fn record_ids(dir: &Path) -> std::result::Result<Vec<String>, String> {
+    let unreadable = |detail: String| {
+        format!(
+            "the ownership records of earlier ferrodroidd runs in {} cannot be checked ({detail})",
+            dir.display()
+        )
+    };
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unreadable(e.to_string())),
+    };
+    if !meta.file_type().is_dir() {
+        return Err(unreadable("not a directory".into()));
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            return Err(unreadable(
+                "they belong to the daemon and this account cannot read them".into(),
+            ));
+        }
+        Err(e) => return Err(unreadable(e.to_string())),
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| unreadable(e.to_string()))?;
+        let name = entry.file_name();
+        if !entry
+            .file_type()
+            .map_err(|e| unreadable(e.to_string()))?
+            .is_file()
+        {
+            return Err(unreadable(format!("unexpected entry {name:?}")));
+        }
+        let name = name.to_string_lossy();
+        let id = match name.strip_suffix(RECORD_SUFFIX) {
+            Some(id) => id,
+            // `.<id>.json.<pid>.<n>.tmp`: an interrupted write that may have been a first record.
+            None => name
+                .strip_suffix(RECORD_TEMP_SUFFIX)
+                .and_then(|rest| rest.strip_prefix('.'))
+                .and_then(|rest| rest.rsplit_once(".json."))
+                .map(|(id, _)| id)
+                .ok_or_else(|| unreadable(format!("unexpected entry {name:?}")))?,
+        };
+        if crate::validation::validate_instance_id(id).is_err() {
+            return Err(unreadable(format!("unexpected entry {name:?}")));
+        }
+        ids.push(id.to_string());
+    }
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
 }
 
 /// Decides whether a destructive operation may run.
 ///
 /// `ids` are instances that must not be active; `roots` are directories that must not be
 /// mounted or used as mount layers. `mountinfo` is `None` when it could not be read.
+/// `leftovers` is what the host shows of guests left by an earlier daemon run; it only
+/// counts when `ferrodroidd` gives no authoritative answer.
 pub fn evaluate(
     view: &DaemonView,
     mountinfo: Option<&str>,
+    leftovers: &Leftovers,
     ids: &[String],
     roots: &[PathBuf],
     action: &str,
@@ -295,15 +493,36 @@ pub fn evaluate(
                 }
             }
         }
-        DaemonView::Unknown(reason) if !ids.is_empty() => {
+        DaemonView::Unknown(reason) => {
             bail!(
                 "cannot {action}: the state of {} could not be confirmed ({reason}). \
-                 Nothing was changed. Retry once ferrodroidd answers, or stop the daemon \
-                 to work offline.",
-                quoted_list(ids)
+                 Nothing was changed. Retry once ferrodroidd answers; if it serves another \
+                 account, run the operation from that account.",
+                if ids.is_empty() {
+                    "the engine".into()
+                } else {
+                    quoted_list(ids)
+                }
             );
         }
-        DaemonView::Unknown(_) | DaemonView::Offline(_) => {}
+        DaemonView::Offline(reason) => {
+            if !leftovers.found.is_empty() {
+                bail!(
+                    "cannot {action}: ferrodroidd gives no instance list ({reason}), but a \
+                     guest of an earlier ferrodroidd run may still use this data ({}). \
+                     Nothing was changed. {START_DAEMON_ADVICE}",
+                    leftovers.found.join("; ")
+                );
+            }
+            if !leftovers.uncertain.is_empty() {
+                bail!(
+                    "cannot {action}: ferrodroidd gives no instance list ({reason}), and a \
+                     guest of an earlier ferrodroidd run cannot be ruled out ({}). \
+                     Nothing was changed. {START_DAEMON_ADVICE}",
+                    leftovers.uncertain.join("; ")
+                );
+            }
+        }
     }
 
     if roots.is_empty() {
@@ -320,17 +539,17 @@ pub fn evaluate(
                 );
             }
         }
-        None => match view {
-            DaemonView::Online(_) => {}
-            DaemonView::Offline(reason) | DaemonView::Unknown(reason) => bail!(
-                "cannot {action}: no instance list from ferrodroidd ({reason}) and \
-                 {MOUNTINFO} is unreadable, so it cannot be verified that nothing is mounted. \
-                 Nothing was changed."
-            ),
-        },
+        None => bail!(
+            "cannot {action}: {MOUNTINFO} is unreadable, so it cannot be verified that nothing is mounted. Nothing was changed."
+        ),
     }
     Ok(())
 }
+
+/// Recovery advice for an offline daemon. Starting the daemon changes no guest: it reports
+/// the guests of earlier runs and how to recover them.
+const START_DAEMON_ADVICE: &str = "Start ferrodroidd (for example from the launcher) and \
+     retry: it checks guests left by an earlier run and reports how to recover them.";
 
 fn quoted_list(ids: &[String]) -> String {
     ids.iter()
@@ -344,6 +563,29 @@ fn instance_roots(paths: &FerroPaths, id: &str) -> Vec<PathBuf> {
         paths.instance_dir(id),
         paths.runtime_dir.join("instances").join(id),
     ]
+}
+
+/// Queries the daemon and, when it gives no authoritative answer, the host, then evaluates.
+fn check(
+    host: &HostRoots,
+    paths: &FerroPaths,
+    view: &DaemonView,
+    ids: &[String],
+    roots: &[PathBuf],
+    scope: LeftoverScope,
+    action: &str,
+) -> Result<()> {
+    let mountinfo = read_mountinfo(&host.mountinfo);
+    let leftovers = match view {
+        DaemonView::Online(_) | DaemonView::Unknown(_) => Leftovers::default(),
+        DaemonView::Offline(_) => find_leftovers(
+            &paths.runtime_dir.join(RECORD_DIR),
+            &host.cgroup_root,
+            ids,
+            scope,
+        ),
+    };
+    evaluate(view, mountinfo.as_deref(), &leftovers, ids, roots, action)
 }
 
 fn template_matches(data_template: Option<&str>, template_id: &str) -> bool {
@@ -392,18 +634,94 @@ pub fn template_dependents(paths: &FerroPaths, template: &str) -> Result<Vec<Str
 /// Guards an operation that rewrites or copies one instance's storage
 /// (delete, clone source, rebase).
 pub fn guard_instance_op(paths: &FerroPaths, socket: &Path, id: &str, action: &str) -> Result<()> {
+    guard_instance_op_with(&HostRoots::system(), paths, socket, id, action)
+}
+
+pub fn guard_instance_op_with(
+    host: &HostRoots,
+    paths: &FerroPaths,
+    socket: &Path,
+    id: &str,
+    action: &str,
+) -> Result<()> {
     let view = query_daemon(socket, STATE_QUERY_TIMEOUT);
-    evaluate(
+    check(
+        host,
+        paths,
         &view,
-        read_mountinfo().as_deref(),
         &[id.to_string()],
         &instance_roots(paths, id),
+        LeftoverScope::Instances,
         action,
+    )
+}
+
+/// Whether two configurations of one instance select different storage layers.
+fn storage_changes(before: &InstanceConfig, after: &InstanceConfig) -> bool {
+    before.image_name != after.image_name
+        || before.data_template != after.data_template
+        || before.enable_arm_translation != after.enable_arm_translation
+}
+
+/// Guards saving an edited instance configuration.
+///
+/// Settings that apply on the next start pass without a check. Changing the image, the
+/// template or the translation layer changes how the instance's stored data is layered,
+/// so it is guarded like a rebase. The ID can never change.
+pub fn guard_instance_edit(
+    paths: &FerroPaths,
+    socket: &Path,
+    before: &InstanceConfig,
+    after: &InstanceConfig,
+) -> Result<()> {
+    guard_instance_edit_with(&HostRoots::system(), paths, socket, before, after)
+}
+
+pub fn guard_instance_edit_with(
+    host: &HostRoots,
+    paths: &FerroPaths,
+    socket: &Path,
+    before: &InstanceConfig,
+    after: &InstanceConfig,
+) -> Result<()> {
+    if before.id != after.id {
+        bail!(
+            "cannot save the settings of `{}`: the instance ID cannot be changed. Nothing was changed.",
+            before.id
+        );
+    }
+    if !storage_changes(before, after) {
+        return Ok(());
+    }
+    guard_instance_op_with(
+        host,
+        paths,
+        socket,
+        &before.id,
+        &format!("change the image or template of `{}`", before.id),
     )
 }
 
 /// Guards capturing `source` into `template`, including replacement of an existing template.
 pub fn guard_capture(
+    paths: &FerroPaths,
+    socket: &Path,
+    source: &InstanceConfig,
+    template: &str,
+    overwrite: bool,
+) -> Result<()> {
+    guard_capture_with(
+        &HostRoots::system(),
+        paths,
+        socket,
+        source,
+        template,
+        overwrite,
+    )
+}
+
+pub fn guard_capture_with(
+    host: &HostRoots,
     paths: &FerroPaths,
     socket: &Path,
     source: &InstanceConfig,
@@ -421,6 +739,7 @@ pub fn guard_capture(
 
     let mut ids = vec![source.id.clone()];
     let mut roots = instance_roots(paths, &source.id);
+    let mut scope = LeftoverScope::Instances;
     let template_dir = paths.template_dir(&template_id);
     if template_dir.exists() {
         if !overwrite {
@@ -435,20 +754,40 @@ pub fn guard_capture(
             }
         }
         roots.push(template_dir);
+        // A guest of an earlier run may use the template even if no configuration names it.
+        scope = LeftoverScope::Any;
     }
 
     let view = query_daemon(socket, STATE_QUERY_TIMEOUT);
-    evaluate(
+    check(
+        host,
+        paths,
         &view,
-        read_mountinfo().as_deref(),
         &ids,
         &roots,
+        scope,
         &format!("capture template `{template_id}` from `{}`", source.id),
     )
 }
 
-/// Guards deleting a template: no instance may depend on it and nothing may mount it.
+/// Guards deleting a template: no instance may depend on it, nothing may mount it, and
+/// without an answer from the daemon at `paths.daemon_socket()` no guest of an earlier run
+/// may remain.
 pub fn guard_template_delete(paths: &FerroPaths, template: &str) -> Result<()> {
+    guard_template_delete_with(
+        &HostRoots::system(),
+        paths,
+        &paths.daemon_socket(),
+        template,
+    )
+}
+
+pub fn guard_template_delete_with(
+    host: &HostRoots,
+    paths: &FerroPaths,
+    socket: &Path,
+    template: &str,
+) -> Result<()> {
     let template_id = sanitize_id(template);
     let action = format!("delete template `{template_id}`");
     let dependents =
@@ -459,13 +798,14 @@ pub fn guard_template_delete(paths: &FerroPaths, template: &str) -> Result<()> {
             quoted_list(&dependents)
         );
     }
-    // No instance depends on the template, so the daemon state is irrelevant; a stray
-    // mount of the template directory still blocks the deletion.
-    evaluate(
-        &DaemonView::Offline("not queried; no instance depends on the template".into()),
-        read_mountinfo().as_deref(),
+    let view = query_daemon(socket, STATE_QUERY_TIMEOUT);
+    check(
+        host,
+        paths,
+        &view,
         &[],
         &[paths.template_dir(&template_id)],
+        LeftoverScope::Any,
         &action,
     )
 }
@@ -512,6 +852,11 @@ mod tests {
             metrics: InstanceMetrics::default(),
         }
     }
+
+    const CLEAR: Leftovers = Leftovers {
+        found: Vec::new(),
+        uncertain: Vec::new(),
+    };
 
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -630,13 +975,21 @@ mod tests {
             status("c", InstanceState::Frozen),
             status("d", InstanceState::Failed),
         ]);
-        let err = evaluate(&view, Some(""), &ids(&["a"]), &[], "delete").unwrap_err();
+        let err = evaluate(&view, Some(""), &CLEAR, &ids(&["a"]), &[], "delete").unwrap_err();
         assert!(err.to_string().contains("`a` is running"), "{err}");
-        let err = evaluate(&view, Some(""), &ids(&["c"]), &[], "delete").unwrap_err();
+        let err = evaluate(&view, Some(""), &CLEAR, &ids(&["c"]), &[], "delete").unwrap_err();
         assert!(err.to_string().contains("frozen"), "{err}");
-        let err = evaluate(&view, Some(""), &ids(&["d"]), &[], "delete").unwrap_err();
+        let err = evaluate(&view, Some(""), &CLEAR, &ids(&["d"]), &[], "delete").unwrap_err();
         assert!(err.to_string().contains("--force"), "{err}");
-        evaluate(&view, Some(""), &ids(&["b", "unknown"]), &[], "delete").unwrap();
+        evaluate(
+            &view,
+            Some(""),
+            &CLEAR,
+            &ids(&["b", "unknown"]),
+            &[],
+            "delete",
+        )
+        .unwrap();
     }
 
     #[test]
@@ -653,7 +1006,7 @@ mod tests {
         guest.recovery = Some("Guest belongs to an earlier session.".into());
         let json = serde_json::to_vec(&guest).unwrap();
         let view = DaemonView::Online(vec![serde_json::from_slice(&json).unwrap()]);
-        let err = evaluate(&view, Some(""), &ids(&["guest"]), &[], "rebase").unwrap_err();
+        let err = evaluate(&view, Some(""), &CLEAR, &ids(&["guest"]), &[], "rebase").unwrap_err();
         let message = err.to_string();
         assert!(message.contains("earlier session"));
         assert!(!message.contains("--force"));
@@ -662,14 +1015,15 @@ mod tests {
     #[test]
     fn unknown_state_blocks_but_offline_allows() {
         let unknown = DaemonView::Unknown("timeout".into());
-        let err = evaluate(&unknown, Some(""), &ids(&["a"]), &[], "delete").unwrap_err();
+        let err = evaluate(&unknown, Some(""), &CLEAR, &ids(&["a"]), &[], "delete").unwrap_err();
         assert!(err.to_string().contains("could not be confirmed"), "{err}");
-        evaluate(&unknown, Some(""), &[], &[], "delete").unwrap();
+        evaluate(&unknown, Some(""), &CLEAR, &[], &[], "delete").unwrap_err();
 
         let offline = DaemonView::Offline("no socket".into());
         evaluate(
             &offline,
             Some(""),
+            &CLEAR,
             &ids(&["a"]),
             &[PathBuf::from("/x")],
             "delete",
@@ -678,6 +1032,7 @@ mod tests {
         let err = evaluate(
             &offline,
             None,
+            &CLEAR,
             &ids(&["a"]),
             &[PathBuf::from("/x")],
             "delete",
@@ -734,6 +1089,7 @@ mod tests {
         let err = evaluate(
             &view,
             Some(MOUNTINFO_FIXTURE),
+            &CLEAR,
             &ids(&["game-1"]),
             &[PathBuf::from("/data/fd/instances/game-1")],
             "delete instance `game-1`",
@@ -754,59 +1110,169 @@ mod tests {
         .unwrap();
     }
 
+    /// Disposable host: data and runtime directories, a cgroup tree and a mount table.
+    struct Host {
+        _dir: TempDir,
+        paths: FerroPaths,
+        roots: HostRoots,
+        sock: PathBuf,
+    }
+
+    impl Host {
+        fn new(tag: &str) -> Self {
+            let dir = TempDir::new(tag);
+            let paths = FerroPaths::from_root(dir.0.join("data"), dir.0.join("run"));
+            let cgroup_root = dir.0.join("cgroup");
+            fs::create_dir_all(&cgroup_root).unwrap();
+            let mountinfo = dir.0.join("mountinfo");
+            fs::write(
+                &mountinfo,
+                "22 1 0:21 / / rw,relatime - ext4 /dev/root rw\n",
+            )
+            .unwrap();
+            let sock = dir.0.join("daemon.sock");
+            Self {
+                roots: HostRoots {
+                    mountinfo,
+                    cgroup_root,
+                },
+                paths,
+                sock,
+                _dir: dir,
+            }
+        }
+
+        fn records(&self) -> PathBuf {
+            self.paths.runtime_dir.join(RECORD_DIR)
+        }
+
+        fn add_record(&self, id: &str) {
+            fs::create_dir_all(self.records()).unwrap();
+            fs::write(self.records().join(format!("{id}.json")), "{}").unwrap();
+        }
+
+        fn guest_cgroup(&self, id: &str, populated: bool) {
+            let dir = self.roots.cgroup_root.join(GUEST_SLICE).join(id);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("cgroup.events"),
+                format!("populated {}\nfrozen 0\n", u8::from(populated)),
+            )
+            .unwrap();
+        }
+
+        fn delete(&self, id: &str) -> Result<()> {
+            guard_instance_op_with(
+                &self.roots,
+                &self.paths,
+                &self.sock,
+                id,
+                &format!("delete instance `{id}`"),
+            )
+        }
+
+        fn delete_template(&self, name: &str) -> Result<()> {
+            guard_template_delete_with(&self.roots, &self.paths, &self.sock, name)
+        }
+    }
+
+    /// Recovery advice must never ask to kill, force, unmount or remove anything.
+    fn assert_safe_advice(message: &str) {
+        assert!(
+            !message.split_whitespace().any(|token| token == "rm"),
+            "{message}"
+        );
+        for word in ["kill", "--force", "umount", "unmount", "remove the record"] {
+            assert!(!message.contains(word), "unsafe advice `{word}`: {message}");
+        }
+    }
+
+    /// Root ignores file modes, so permission fixtures do not apply to it.
+    fn is_root() -> bool {
+        fs::metadata("/proc/self")
+            .map(|m| std::os::unix::fs::MetadataExt::uid(&m) == 0)
+            .unwrap_or(false)
+    }
+
+    /// Restores a directory's mode on drop, so fixtures can always be cleaned up.
+    struct ModeGuard(PathBuf, u32);
+
+    impl ModeGuard {
+        fn set(path: &Path, mode: u32) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let old = fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            Self(path.to_path_buf(), old)
+        }
+    }
+
+    impl Drop for ModeGuard {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    const STOPPED_GAME_1: &str = "{\"status\":\"instance_list\",\"instances\":[{\"id\":\"game-1\",\
+        \"name\":\"game-1\",\"backend\":\"linux_container\",\"state\":\"stopped\",\
+        \"ip_address\":\"10.0.0.2\",\"adb_port\":5555,\"wayland_socket\":null,\"metrics\":\
+        {\"memory_current_bytes\":0,\"cpu_usage_usec\":0,\"pid\":null,\"current_fps\":0.0}}]}\n";
+
     #[test]
     fn template_dependents_and_delete_guard() {
-        let dir = TempDir::new("deps");
-        let paths = FerroPaths::from_root(dir.0.join("data"), dir.0.join("run"));
-        assert!(template_dependents(&paths, "base").unwrap().is_empty());
+        let host = Host::new("deps");
+        let paths = &host.paths;
+        assert!(template_dependents(paths, "base").unwrap().is_empty());
 
-        write_instance(&paths, "acct-1", Some("base"));
-        write_instance(&paths, "acct-2", Some("Base"));
-        write_instance(&paths, "solo", None);
-        write_instance(&paths, "other", Some("base-2"));
+        write_instance(paths, "acct-1", Some("base"));
+        write_instance(paths, "acct-2", Some("Base"));
+        write_instance(paths, "solo", None);
+        write_instance(paths, "other", Some("base-2"));
         assert_eq!(
-            template_dependents(&paths, "base").unwrap(),
+            template_dependents(paths, "base").unwrap(),
             ids(&["acct-1", "acct-2"])
         );
 
         fs::create_dir_all(paths.template_dir("base")).unwrap();
-        let err = guard_template_delete(&paths, "base").unwrap_err();
+        let err = host.delete_template("base").unwrap_err();
         assert!(err.to_string().contains("`acct-1`"), "{err}");
 
         fs::create_dir_all(paths.template_dir("unused")).unwrap();
-        guard_template_delete(&paths, "unused").unwrap();
+        host.delete_template("unused").unwrap();
 
         // An unreadable configuration makes the dependency ambiguous.
         let broken = paths.instance_dir("broken");
         fs::create_dir_all(&broken).unwrap();
         fs::write(broken.join("instance.toml"), "not = [valid").unwrap();
-        let err = guard_template_delete(&paths, "unused").unwrap_err();
+        let err = host.delete_template("unused").unwrap_err();
         assert!(err.to_string().contains("might use template"), "{err}");
     }
 
     #[test]
     fn capture_guard_rejects_derived_existing_and_active() {
-        let dir = TempDir::new("capture");
-        let paths = FerroPaths::from_root(dir.0.join("data"), dir.0.join("run"));
-        let sock = dir.0.join("daemon.sock");
+        let host = Host::new("capture");
+        let (paths, sock, roots) = (&host.paths, &host.sock, &host.roots);
+        let capture = |source: &InstanceConfig, overwrite: bool| {
+            guard_capture_with(roots, paths, sock, source, "base", overwrite)
+        };
 
         let mut derived = InstanceConfig::new("child", "img", 1, DevicePreset::Pixel8Pro);
         derived.data_template = Some("base".into());
-        let err = guard_capture(&paths, &sock, &derived, "new", false).unwrap_err();
+        let err = capture(&derived, false).unwrap_err();
         assert!(err.to_string().contains("derived"), "{err}");
 
         let master = InstanceConfig::new("master", "img", 2, DevicePreset::Pixel8Pro);
         // Daemon offline, nothing mounted, no existing template: allowed.
-        guard_capture(&paths, &sock, &master, "base", false).unwrap();
+        capture(&master, false).unwrap();
 
         fs::create_dir_all(paths.template_dir("base")).unwrap();
-        let err = guard_capture(&paths, &sock, &master, "base", false).unwrap_err();
+        let err = capture(&master, false).unwrap_err();
         assert!(err.to_string().contains("--overwrite"), "{err}");
 
         // Replacement while a dependent is running is refused.
-        write_instance(&paths, "acct-1", Some("base"));
+        write_instance(paths, "acct-1", Some("base"));
         let server = serve_once(
-            &sock,
+            sock,
             Some(
                 "{\"status\":\"instance_list\",\"instances\":[{\"id\":\"acct-1\",\"name\":\"acct-1\",\
                  \"backend\":\"linux_container\",\"state\":\"running\",\"ip_address\":\"10.0.0.2\",\
@@ -814,26 +1280,253 @@ mod tests {
                  \"cpu_usage_usec\":0,\"pid\":null,\"current_fps\":0.0}}]}\n",
             ),
         );
-        let err = guard_capture(&paths, &sock, &master, "base", true).unwrap_err();
+        let err = capture(&master, true).unwrap_err();
         server.join().unwrap();
         assert!(err.to_string().contains("`acct-1` is running"), "{err}");
 
         // Offline replacement with stopped dependents is a legitimate workflow.
-        let _ = fs::remove_file(&sock);
-        guard_capture(&paths, &sock, &master, "base", true).unwrap();
+        let _ = fs::remove_file(sock);
+        capture(&master, true).unwrap();
+
+        // Replacing a template is refused offline while any guest of an earlier run remains,
+        // even one whose configuration no longer names the template.
+        host.add_record("renamed");
+        let err = capture(&master, true).unwrap_err();
+        assert!(err.to_string().contains("`renamed`"), "{err}");
+        assert_safe_advice(&err.to_string());
+        // A new template only needs the source instance to be free.
+        guard_capture_with(roots, paths, sock, &master, "fresh", false).unwrap();
     }
 
     #[test]
     fn instance_guard_offline_allows_and_unknown_blocks() {
-        let dir = TempDir::new("inst");
-        let paths = FerroPaths::from_root(dir.0.join("data"), dir.0.join("run"));
-        let sock = dir.0.join("daemon.sock");
-        guard_instance_op(&paths, &sock, "game-1", "delete instance `game-1`").unwrap();
+        let host = Host::new("inst");
+        host.delete("game-1").unwrap();
 
-        let server = serve_once(&sock, Some("garbage\n"));
-        let err =
-            guard_instance_op(&paths, &sock, "game-1", "delete instance `game-1`").unwrap_err();
+        let server = serve_once(&host.sock, Some("garbage\n"));
+        let err = host.delete("game-1").unwrap_err();
         server.join().unwrap();
         assert!(err.to_string().contains("could not be confirmed"), "{err}");
+        assert!(!err.to_string().contains("stop the daemon"), "{err}");
+        assert_safe_advice(&err.to_string());
+    }
+
+    #[test]
+    fn fresh_install_works_offline() {
+        let host = Host::new("fresh");
+        assert!(!host.paths.runtime_dir.exists());
+        host.delete("game-1").unwrap();
+        fs::create_dir_all(host.paths.template_dir("base")).unwrap();
+        host.delete_template("base").unwrap();
+        let src = InstanceConfig::new("master", "img", 2, DevicePreset::Pixel8Pro);
+        guard_capture_with(&host.roots, &host.paths, &host.sock, &src, "base", true).unwrap();
+
+        // An empty, readable record directory and an empty slice are just as clean.
+        fs::create_dir_all(host.records()).unwrap();
+        fs::create_dir_all(host.roots.cgroup_root.join(GUEST_SLICE)).unwrap();
+        host.delete("game-1").unwrap();
+        host.delete_template("base").unwrap();
+    }
+
+    #[test]
+    fn missing_socket_with_leftover_record_blocks_affected_instance() {
+        let host = Host::new("record");
+        host.add_record("game-1");
+        let err = host.delete("game-1").unwrap_err().to_string();
+        assert!(err.contains("ownership record"), "{err}");
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(err.contains("Start ferrodroidd"), "{err}");
+        assert_safe_advice(&err);
+
+        // Other instances stay usable offline.
+        host.delete("game-2").unwrap();
+        // A template may be used by any guest of an earlier run.
+        fs::create_dir_all(host.paths.template_dir("base")).unwrap();
+        let err = host.delete_template("base").unwrap_err().to_string();
+        assert!(err.contains("`game-1`"), "{err}");
+
+        // An interrupted first record write counts as well.
+        let host = Host::new("record-tmp");
+        fs::create_dir_all(host.records()).unwrap();
+        fs::write(host.records().join(".game-1.json.42.0.tmp"), "").unwrap();
+        assert!(host.delete("game-1").is_err());
+        host.delete("game-2").unwrap();
+    }
+
+    #[test]
+    fn stale_socket_with_live_guest_cgroup_blocks() {
+        let host = Host::new("cgroup");
+        drop(UnixListener::bind(&host.sock).unwrap());
+        host.guest_cgroup("game-1", true);
+        let err = host.delete("game-1").unwrap_err().to_string();
+        assert!(err.contains("still contains processes"), "{err}");
+        assert_safe_advice(&err);
+        fs::create_dir_all(host.paths.template_dir("base")).unwrap();
+        assert!(host.delete_template("base").is_err());
+
+        // An empty cgroup left behind holds no guest.
+        host.guest_cgroup("game-1", false);
+        host.delete("game-1").unwrap();
+        host.delete_template("base").unwrap();
+    }
+
+    #[test]
+    fn uncertain_host_state_blocks_offline() {
+        // The record path is not a directory.
+        let host = Host::new("unc-file");
+        fs::create_dir_all(&host.paths.runtime_dir).unwrap();
+        fs::write(host.records(), "").unwrap();
+        let err = host.delete("game-1").unwrap_err().to_string();
+        assert!(err.contains("cannot be ruled out"), "{err}");
+        assert_safe_advice(&err);
+
+        // An entry that is not a record.
+        let host = Host::new("unc-entry");
+        fs::create_dir_all(host.records()).unwrap();
+        fs::write(host.records().join("notes.txt"), "").unwrap();
+        assert!(host.delete("game-1").is_err());
+
+        // A guest cgroup whose state cannot be read.
+        let host = Host::new("unc-cgroup");
+        fs::create_dir_all(host.roots.cgroup_root.join(GUEST_SLICE).join("game-1")).unwrap();
+        let err = host.delete("game-1").unwrap_err().to_string();
+        assert!(err.contains("cannot be checked"), "{err}");
+
+        // No cgroup hierarchy at all: absence of the guest cgroup proves nothing.
+        let host = Host::new("unc-root");
+        fs::remove_dir(&host.roots.cgroup_root).unwrap();
+        assert!(host.delete("game-1").is_err());
+    }
+
+    #[test]
+    fn unreadable_record_directory_always_blocks() {
+        if is_root() {
+            eprintln!("skipped: root can read any directory");
+            return;
+        }
+        let host = Host::new("unreadable");
+        host.add_record("game-1");
+        let records = host.records();
+        {
+            let _closed = ModeGuard::set(&records, 0o000);
+            let err = host.delete("game-2").unwrap_err().to_string();
+            assert!(err.contains("cannot read them"), "{err}");
+            assert_safe_advice(&err);
+        }
+
+        fs::remove_file(records.join("game-1.json")).unwrap();
+        let _closed = ModeGuard::set(&records, 0o000);
+        let err = host.delete("game-2").unwrap_err().to_string();
+        assert!(err.contains("cannot read them"), "{err}");
+    }
+
+    #[test]
+    fn online_daemon_is_authoritative_and_recovery_unblocks() {
+        let host = Host::new("recover");
+        host.add_record("game-1");
+        host.guest_cgroup("game-1", true);
+        assert!(host.delete("game-1").is_err());
+
+        // Started again, the daemon checks the earlier run itself; its answer decides.
+        let server = serve_once(&host.sock, Some(STOPPED_GAME_1));
+        host.delete("game-1").unwrap();
+        server.join().unwrap();
+        let _ = fs::remove_file(&host.sock);
+
+        // Once the earlier guest is gone and its record dropped, offline work resumes.
+        fs::remove_file(host.records().join("game-1.json")).unwrap();
+        host.guest_cgroup("game-1", false);
+        host.delete("game-1").unwrap();
+    }
+
+    #[test]
+    fn unknown_daemon_blocks_templates() {
+        let unknown = DaemonView::Unknown("permission denied".into());
+        let found = Leftovers {
+            found: vec!["instance `x` still has an ownership record".into()],
+            uncertain: Vec::new(),
+        };
+        let err = evaluate(&unknown, Some(""), &found, &[], &[], "delete template `t`")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("permission denied"), "{err}");
+        assert_safe_advice(&err);
+        // An online daemon is authoritative; host traces are its business.
+        evaluate(
+            &DaemonView::Online(Vec::new()),
+            Some(""),
+            &found,
+            &ids(&["x"]),
+            &[],
+            "delete",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn foreign_daemon_socket_is_denied_and_blocks() {
+        if is_root() {
+            eprintln!("skipped: root may connect to any socket");
+            return;
+        }
+        // A socket this account may not use, like one owned by another desktop user.
+        let host = Host::new("denied");
+        let _listener = UnixListener::bind(&host.sock).unwrap();
+        let _closed = ModeGuard::set(&host.sock, 0o000);
+        let view = query_daemon(&host.sock, Duration::from_secs(1));
+        assert!(
+            matches!(&view, DaemonView::Unknown(r) if r.contains("permission denied")),
+            "{view:?}"
+        );
+        let err = host.delete("game-1").unwrap_err().to_string();
+        assert!(err.contains("another account"), "{err}");
+        assert_safe_advice(&err);
+    }
+
+    #[test]
+    fn own_daemon_socket_is_allowed() {
+        let host = Host::new("allowed");
+        let server = serve_once(&host.sock, Some(STOPPED_GAME_1));
+        host.delete("game-1").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn edit_guard_checks_only_storage_changes() {
+        let host = Host::new("edit");
+        host.add_record("game-1");
+        let before = InstanceConfig::new("game-1", "img", 1, DevicePreset::Pixel8Pro);
+        let edit = |after: &InstanceConfig| {
+            guard_instance_edit_with(&host.roots, &host.paths, &host.sock, &before, after)
+        };
+
+        // Settings for the next start never touch stored data.
+        let mut settings = before.clone();
+        settings.name = "Main account".into();
+        settings.display.dpi += 40;
+        edit(&settings).unwrap();
+
+        let changes: [fn(&mut InstanceConfig); 3] = [
+            |c| c.image_name = "other".into(),
+            |c| c.data_template = Some("base".into()),
+            |c| c.enable_arm_translation = !c.enable_arm_translation,
+        ];
+        for change in changes {
+            let mut after = before.clone();
+            change(&mut after);
+            let err = edit(&after).unwrap_err().to_string();
+            assert!(err.contains("image or template"), "{err}");
+            assert_safe_advice(&err);
+        }
+
+        let mut renamed = before.clone();
+        renamed.id = "game-9".into();
+        assert!(edit(&renamed).unwrap_err().to_string().contains("ID"));
+
+        // Without leftovers the storage change is allowed offline.
+        fs::remove_file(host.records().join("game-1.json")).unwrap();
+        let mut after = before.clone();
+        after.image_name = "other".into();
+        edit(&after).unwrap();
     }
 }

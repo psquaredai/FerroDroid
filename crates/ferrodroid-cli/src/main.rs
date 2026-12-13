@@ -518,7 +518,7 @@ fn handle_template(action: TemplateCommand, paths: &FerroPaths, socket: &Path) -
             Ok(())
         }
         TemplateCommand::Delete { name } => {
-            guard::guard_template_delete(paths, &name)?;
+            guard::guard_template_delete_with(&guard::HostRoots::system(), paths, socket, &name)?;
             templates.delete(&name)?;
             println!("Deleted Game-Template `{name}`");
             Ok(())
