@@ -4,6 +4,10 @@ use crate::backend::InstanceStatus;
 use crate::config::InstanceConfig;
 use crate::doctor::DiagnosticReport;
 
+/// Stable prefix for a start refusal that also applies to the remaining batch.
+/// Preserve the existing text-only Error response for older clients.
+pub const LOW_HOST_MEMORY: &str = "Low host memory.";
+
 /// Line-delimited JSON RPC requests sent from unprivileged `ferrodroid` / `ferrodroid-ui`
 /// to privileged `ferrodroidd` over Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]

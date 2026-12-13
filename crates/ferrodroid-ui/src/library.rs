@@ -288,7 +288,7 @@ impl FerroDroidApp {
         });
     }
 
-    fn control(&mut self, snap: &UiSnapshot, id: &str) {
+    pub(super) fn control(&mut self, snap: &UiSnapshot, id: &str) {
         if let Some(reason) = snap.recovery(id) {
             self.message = Some(reason.to_owned());
             return;

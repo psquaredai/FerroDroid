@@ -1,5 +1,9 @@
 use super::*;
 use egui::{Align2, Painter, Ui, pos2, vec2};
+use ferrodroid_core::{
+    InstanceStatus,
+    backend::{ProtectionState, ProtectionStatus},
+};
 
 impl FerroDroidApp {
     pub(super) fn navigation(&mut self, ctx: &egui::Context, snap: &UiSnapshot, s: f32) {
@@ -241,6 +245,110 @@ impl FerroDroidApp {
             });
     }
 
+    /// Overload notices stay above the page until a snapshot no longer reports them. The most
+    /// urgent rows come first in a height-bounded list; the rest are counted and listed in
+    /// Instances, so the page controls stay reachable in small windows.
+    pub(super) fn protection_alerts(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
+        const ROWS: usize = 3;
+        let alerts = snap.protection_alerts();
+        let Some((_, worst)) = alerts.first() else {
+            return;
+        };
+        let accent = alert_color(worst.state);
+        let enabled = snap.busy_message.is_none();
+        egui::TopBottomPanel::top("protection_alerts")
+            .frame(
+                egui::Frame::NONE
+                    .fill(BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, accent))
+                    .inner_margin(egui::Margin::symmetric(20, 8)),
+            )
+            .show(ctx, |ui| {
+                notice_scroll(ctx, "protection_alerts").show(ui, |ui| {
+                    for &(guest, notice) in alerts.iter().take(ROWS) {
+                        ui.add_enabled_ui(enabled, |ui| self.alert_row(ui, snap, guest, notice));
+                    }
+                });
+                if let Some(more) = alerts.len().checked_sub(ROWS).filter(|&n| n > 0) {
+                    ui.horizontal(|ui| {
+                        let text = if more == 1 {
+                            "1 more guest needs attention.".to_owned()
+                        } else {
+                            format!("{more} more guests need attention.")
+                        };
+                        ui.label(RichText::new(text).color(TEXT_SECONDARY));
+                        if self.tab != NavTab::Instances
+                            && ui.button("Review in Instances").clicked()
+                        {
+                            self.tab = NavTab::Instances;
+                        }
+                    });
+                }
+            });
+    }
+
+    fn alert_row(
+        &mut self,
+        ui: &mut Ui,
+        snap: &UiSnapshot,
+        guest: &InstanceStatus,
+        notice: &ProtectionStatus,
+    ) {
+        let id = guest.id.as_str();
+        let mut title = format!("{}  ·  {id}", alert_title(notice.state));
+        if snap.recovery(id).is_some() {
+            title.push_str("  ·  recovery needed");
+        }
+        let mut message = notice.message.clone();
+        if guest
+            .metrics
+            .coverage
+            .as_ref()
+            .is_some_and(|c| c.partially_frozen)
+        {
+            message.push_str(" Some guest processes are outside the pause and may keep running.");
+        }
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.alert_controls(ui, snap, id);
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    let color = alert_color(notice.state);
+                    ui.label(RichText::new(title).font(bold(15.)).color(color));
+                    ui.add(egui::Label::new(RichText::new(message).color(TEXT_SECONDARY)).wrap());
+                });
+            });
+        });
+    }
+
+    /// The same recovery actions as the instance list: an automatic pause keeps Resume and a
+    /// normal Stop, and recovery or cleanup states keep their safe action.
+    fn alert_controls(&mut self, ui: &mut Ui, snap: &UiSnapshot, id: &str) {
+        let frozen = snap
+            .live_status
+            .get(id)
+            .is_some_and(|g| g.state == InstanceState::Frozen);
+        if frozen
+            && ui
+                .add(danger_action("Stop"))
+                .on_hover_text(
+                    "Thaws the guest and asks Android to shut down; it is ended if it does not \
+                     exit in time. Unsaved game progress may be lost, so resume and save in the \
+                     game first if you can.",
+                )
+                .clicked()
+        {
+            self.dispatch(UiAction::StopInstance {
+                id: id.into(),
+                force: false,
+            });
+        }
+        if let Some(label) = crate::library::control_label(snap, id)
+            && ui.add(secondary_action(label)).clicked()
+        {
+            self.control(snap, id);
+        }
+    }
+
     pub(super) fn messages(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
         if let Some(reason) = &snap.status_error {
             egui::TopBottomPanel::bottom("instance_status_error")
@@ -281,14 +389,19 @@ impl FerroDroidApp {
                                 egui::Label::new(RichText::new(msg).color(ACCENT_AMBER_LIGHT))
                                     .wrap(),
                             );
-                        } else if let Some((error, msg)) = banner {
+                        } else if let Some((true, msg)) = banner {
+                            // Refusal reasons such as low host memory stay readable, and long
+                            // lists scroll instead of covering the page.
+                            notice_scroll(ctx, "error_banner").show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).color(STATUS_DANGER))
+                                        .wrap(),
+                                );
+                            });
+                        } else if let Some((_, msg)) = banner {
                             ui.add(
-                                egui::Label::new(RichText::new(msg).color(if *error {
-                                    STATUS_DANGER
-                                } else {
-                                    TEXT_SECONDARY
-                                }))
-                                .truncate(),
+                                egui::Label::new(RichText::new(msg).color(TEXT_SECONDARY))
+                                    .truncate(),
                             )
                             .on_hover_text(msg);
                         }
@@ -736,20 +849,24 @@ impl FerroDroidApp {
 
 /// Keep the same resource information on home cards and in the instance list.
 pub(super) fn resource_details(snap: &UiSnapshot, id: &str) -> String {
+    let mut details = snap
+        .protection(id)
+        .map(|p| format!("\n{}", p.message))
+        .unwrap_or_default();
     if !snap.daemon_online || !snap.status_available {
-        return String::new();
+        return details;
     }
     let Some(c) = snap
         .live_status
         .get(id)
         .and_then(|s| s.metrics.coverage.as_ref())
     else {
-        return String::new();
+        return details;
     };
-    let mut details = format!(
+    details.push_str(&format!(
         "\nCgroup covers {} of {} guest processes",
         c.in_instance_cgroup, c.guest_processes
-    );
+    ));
     if let Some(limits) = &c.limits {
         let mut parts = Vec::new();
         if let Some(cpu) = limits.cpu_quota_percent {
@@ -784,9 +901,30 @@ pub(super) fn status(snap: &UiSnapshot, id: &str) -> (&'static str, Color32) {
     let coverage = guest.and_then(|s| s.metrics.coverage.as_ref());
     let warning = coverage
         .is_some_and(|c| !c.cgroup_complete || !c.memory_complete || !c.warnings.is_empty());
+    let protection = snap.protection(id).map(|p| p.state);
+    let overloaded = matches!(
+        protection,
+        Some(ProtectionState::Paused | ProtectionState::PauseFailed)
+    );
     match guest.map(|a| a.state).unwrap_or(InstanceState::Stopped) {
         InstanceState::Frozen if coverage.is_some_and(|c| c.partially_frozen) => {
             ("Partial freeze", STATUS_DANGER)
+        }
+        InstanceState::Frozen if protection == Some(ProtectionState::Paused) => {
+            ("Auto-paused", STATUS_DANGER)
+        }
+        InstanceState::Running | InstanceState::Starting if overloaded => {
+            ("Overloaded ⚠", STATUS_DANGER)
+        }
+        InstanceState::Running | InstanceState::Starting
+            if protection == Some(ProtectionState::Warning) =>
+        {
+            ("High load ⚠", ACCENT_AMBER_LIGHT)
+        }
+        InstanceState::Running | InstanceState::Starting
+            if protection == Some(ProtectionState::Unavailable) =>
+        {
+            ("Unmonitored ⚠", ACCENT_AMBER_LIGHT)
         }
         InstanceState::Frozen if warning => ("Frozen ⚠", ACCENT_AMBER_LIGHT),
         InstanceState::Running if warning => ("Running ⚠", ACCENT_AMBER_LIGHT),
@@ -797,6 +935,33 @@ pub(super) fn status(snap: &UiSnapshot, id: &str) -> (&'static str, Color32) {
         InstanceState::Failed => ("Cleanup needed", STATUS_DANGER),
         InstanceState::Frozen => ("Frozen", Color32::from_rgb(105, 185, 255)),
         InstanceState::Stopped => ("Stopped", Color32::from_gray(138)),
+    }
+}
+
+/// A notice scrolls once it is taller than a fifth of the window. A panel only offers the
+/// height it had in the previous frame, so the bound is also claimed as the minimum; the
+/// area still shrinks to short content.
+fn notice_scroll(ctx: &egui::Context, id: &str) -> egui::ScrollArea {
+    let height = (ctx.screen_rect().height() * 0.2).clamp(44., 200.);
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .min_scrolled_height(height)
+        .max_height(height)
+}
+
+fn alert_title(state: ProtectionState) -> &'static str {
+    match state {
+        ProtectionState::Paused => "Paused automatically",
+        ProtectionState::PauseFailed => "Overload, automatic pause failed",
+        ProtectionState::Warning => "High load",
+        ProtectionState::Unavailable => "Overload protection unavailable",
+    }
+}
+
+fn alert_color(state: ProtectionState) -> Color32 {
+    match state {
+        ProtectionState::Warning | ProtectionState::Unavailable => ACCENT_AMBER_LIGHT,
+        _ => STATUS_DANGER,
     }
 }
 

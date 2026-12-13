@@ -15,6 +15,8 @@
 - [x] **Verify downloads in offline tests.** Check sizes, SHA-256 digests and ZIP layouts. Test interrupted transfers, failed extraction, rollback, mounted layers and a concurrent guest start.
 - [ ] **Verify real installations.** Download both Waydroid channels and both ARM translation layers on a disposable host. Interrupt and resume a transfer. Verify rollback and confirm that the next boot uses the new image pair. Test low disk space and filesystems without rename exchange.
 - [x] **Test resource containment with simulated guests.** Require a cgroup namespace and a task budget, check hard memory limits and report incomplete process coverage. Test freeze rollback, resume and helper startup failures.
+- [x] **Exercise overload protection in simulations.** Check task growth, crash loops and refused forks. Pause only the affected guest, show the reason in the launcher and keep manual recovery available. Halt batch starts when host RAM runs low.
+- [ ] **Calibrate [overload protection](README.md#monitoring-guest-resources).** Compare normal Android boots and Epic Seven sessions with one, two and four guests on a disposable host. Check for false alarms during game updates and loading. Verify the low-memory refusal and recovery from an automatic pause with controlled inputs, without exhausting the host.
 - [ ] **Check resource limits on a disposable host.** Boot one guest and confirm every Android child cgroup, shell command and helper stays in the instance subtree. Check CPU, RAM, task counts, freeze and thaw against the full guest process list. Measure normal peaks before tuning the 8,192-task budget. Investigate Android camera and media crash loops and assess a combined budget before testing groups.
 
 ## 2. Test the release candidate

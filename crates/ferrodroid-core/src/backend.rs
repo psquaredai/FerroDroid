@@ -47,6 +47,8 @@ pub struct InstanceMetrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtectionState {
+    /// Monitoring cannot currently tell whether the guest is overloaded.
+    Unavailable,
     Warning,
     Paused,
     PauseFailed,

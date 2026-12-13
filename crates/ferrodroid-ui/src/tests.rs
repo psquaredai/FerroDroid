@@ -276,3 +276,243 @@ fn partial_freeze_warns_and_keeps_resume_available() {
         assert!(details.contains(expected), "{details}");
     }
 }
+
+/// Renders the launcher offline at a fixed window size and records painted text.
+struct Harness {
+    ctx: egui::Context,
+    app: FerroDroidApp,
+    rx: mpsc::Receiver<UiAction>,
+    size: egui::Vec2,
+}
+
+impl Harness {
+    fn new(size: egui::Vec2) -> Self {
+        let ctx = egui::Context::default();
+        apply_launcher_theme(&ctx);
+        let (tx, rx) = mpsc::channel();
+        // No group file is read or written: nothing below changes the selection.
+        let root = std::env::temp_dir().join(format!("ferro-alerts-test-{}", std::process::id()));
+        let bridge = BackendBridge {
+            tx,
+            state: Arc::new(Mutex::new(sample())),
+            paths: FerroPaths::from_root(root.clone(), root.join("runtime")),
+        };
+        let app = FerroDroidApp::with_bridge(UiAssets::load(&ctx), bridge);
+        Self { ctx, app, rx, size }
+    }
+
+    /// Visible text shapes sorted top to bottom, with the centre of their visible part and
+    /// whether they are shown whole.
+    fn frame(&mut self, snap: &UiSnapshot, events: Vec<Event>) -> Vec<(String, Pos2, bool)> {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            ..Default::default()
+        };
+        let app = &mut self.app;
+        let output = self.ctx.run(input, |ctx| app.render(ctx, snap));
+        let mut labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => {
+                    let rect = Rect::from_min_size(t.pos, t.galley.size());
+                    let shown = rect.intersect(s.clip_rect);
+                    let whole = s.clip_rect.contains_rect(rect);
+                    shown
+                        .is_positive()
+                        .then(|| (t.galley.text().to_owned(), shown.center(), whole))
+                }
+                _ => None,
+            })
+            .collect();
+        labels.sort_by(|a, b| a.1.y.total_cmp(&b.1.y));
+        labels
+    }
+
+    fn click(&mut self, snap: &UiSnapshot, pos: Pos2) {
+        for pressed in [true, false] {
+            self.frame(
+                snap,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+    }
+}
+
+/// Positions of texts that are shown whole, so a clipped title or button does not count.
+fn find(labels: &[(String, Pos2, bool)], text: &str) -> Vec<Pos2> {
+    labels
+        .iter()
+        .filter(|(t, _, whole)| *whole && t == text)
+        .map(|(_, p, _)| *p)
+        .collect()
+}
+
+/// Four guests with protection notices: paused, pause failed and two warnings.
+fn overloaded(message: impl Fn(&str) -> String) -> UiSnapshot {
+    use ferrodroid_core::backend::{ProtectionState, ProtectionStatus};
+    let mut snap = sample();
+    for (id, state, protection) in [
+        ("guest-1", InstanceState::Frozen, ProtectionState::Paused),
+        (
+            "guest-2",
+            InstanceState::Running,
+            ProtectionState::PauseFailed,
+        ),
+        ("guest-3", InstanceState::Running, ProtectionState::Warning),
+        ("guest-4", InstanceState::Running, ProtectionState::Warning),
+    ] {
+        let mut guest = running(id);
+        guest.state = state;
+        guest.metrics.protection = Some(Box::new(ProtectionStatus {
+            state: protection,
+            message: message(id),
+        }));
+        snap.live_status.insert(id.into(), guest);
+    }
+    snap
+}
+
+#[test]
+fn missing_overload_counters_do_not_report_high_load() {
+    use ferrodroid_core::backend::{ProtectionState, ProtectionStatus};
+    let mut snap = sample();
+    let mut guest = running("guest-1");
+    guest.metrics.protection = Some(Box::new(ProtectionStatus {
+        state: ProtectionState::Unavailable,
+        message: "Cannot read task counters.".into(),
+    }));
+    snap.live_status.insert(guest.id.clone(), guest);
+    assert_eq!(super::home::status(&snap, "guest-1").0, "Unmonitored ⚠");
+    let mut ui = Harness::new(vec2(1100., 640.));
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    assert_eq!(
+        find(&labels, "Overload protection unavailable  ·  guest-1").len(),
+        1
+    );
+    assert!(!labels.iter().any(|(t, ..)| t.contains("High load")));
+}
+
+#[test]
+fn overload_alerts_name_guests_keep_controls_and_clear_when_healthy() {
+    let mut ui = Harness::new(vec2(1586., 992.));
+    let mut snap = overloaded(|id| format!("{id}: 7900 of 8192 tasks."));
+    let low = "Started 1 of 3 instance(s). Failed: guest-2: Low host memory. Only 900 MiB available. Free some RAM and retry. Skipped 1 after the low memory refusal: guest-3.";
+    snap.status_banner = Some((true, low.into()));
+    for (id, label) in [
+        ("guest-1", "Auto-paused"),
+        ("guest-2", "Overloaded ⚠"),
+        ("guest-3", "High load ⚠"),
+    ] {
+        assert_eq!(super::home::status(&snap, id).0, label);
+    }
+    assert_eq!(
+        super::library::control_label(&snap, "guest-1"),
+        Some("Resume")
+    );
+    assert!(super::home::resource_details(&snap, "guest-1").contains("7900 of 8192"));
+
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    // The most urgent guests are listed by name with the reason in view; the rest are counted.
+    for text in [
+        "Overload, automatic pause failed  ·  guest-2",
+        "Paused automatically  ·  guest-1",
+        "High load  ·  guest-3",
+        "guest-1: 7900 of 8192 tasks.",
+        "1 more guest needs attention.",
+        low,
+    ] {
+        assert_eq!(find(&labels, text).len(), 1, "{text}");
+    }
+    assert!(!labels.iter().any(|(t, ..)| t == "High load  ·  guest-4"));
+    let rows = find(&labels, "Stop");
+    assert_eq!(rows.len(), 3);
+    assert!(rows[0].y < find(&labels, "Paused automatically  ·  guest-1")[0].y);
+    assert_eq!(find(&labels, "Resume").len(), 1);
+    let manage = find(&labels, "Manage guests")[0];
+
+    // A daemon-paused guest keeps Resume and the normal, unforced Stop.
+    ui.click(&snap, find(&labels, "Resume")[0]);
+    assert!(matches!(ui.rx.try_recv(), Ok(UiAction::ThawInstance(id)) if id == "guest-1"));
+    ui.click(&snap, rows[1]);
+    assert!(matches!(
+        ui.rx.try_recv(),
+        Ok(UiAction::StopInstance { id, force: false }) if id == "guest-1"
+    ));
+    ui.click(&snap, rows[0]);
+    assert!(matches!(
+        ui.rx.try_recv(),
+        Ok(UiAction::StopInstance { id, force: false }) if id == "guest-2"
+    ));
+    // The page below the alerts keeps working.
+    ui.click(&snap, manage);
+    assert_eq!(ui.app.tab, NavTab::Instances);
+    assert!(ui.rx.try_recv().is_err());
+
+    // Busy work disables the alert controls.
+    snap.busy_message = Some("Stopping `guest-2`...".into());
+    ui.click(&snap, rows[0]);
+    assert!(ui.rx.try_recv().is_err());
+    snap.busy_message = None;
+
+    // Healthy or unknown snapshots remove every notice.
+    let mut unknown = snap.clone();
+    unknown.status_available = false;
+    for guest in snap.live_status.values_mut() {
+        guest.metrics.protection = None;
+    }
+    for s in [&snap, &unknown] {
+        let labels = ui.frame(s, vec![]);
+        assert!(
+            !labels
+                .iter()
+                .any(|(t, ..)| t.contains("automatically") || t.contains("need attention")),
+            "{labels:?}"
+        );
+    }
+    assert_eq!(super::home::status(&snap, "guest-1").0, "Frozen");
+}
+
+#[test]
+fn long_alerts_and_refusals_scroll_and_keep_main_controls_reachable() {
+    let mut ui = Harness::new(vec2(1100., 640.));
+    let mut snap = overloaded(|id| format!("{id} spawned too many tasks. ").repeat(12));
+    let skipped: Vec<_> = (5..=60).map(|i| format!("guest-{i}")).collect();
+    let refusal = format!(
+        "Started 0 of 57 instance(s). Failed: guest-1: {} Skipped 56 after the low memory refusal: {}.",
+        "Low host memory. Only 900 MiB available. Free some RAM and retry.".repeat(6),
+        skipped.join(", ")
+    );
+    snap.status_banner = Some((true, refusal.clone()));
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    // The most urgent guest and the counted remainder stay in view at the top.
+    let title = find(&labels, "Overload, automatic pause failed  ·  guest-2");
+    assert_eq!(title.len(), 1, "{labels:?}");
+    assert!(title[0].y < 200., "{title:?}");
+    assert_eq!(find(&labels, "1 more guest needs attention.").len(), 1);
+    // The hero action between the scrolling notices is visible and works.
+    let manage = find(&labels, "Manage guests");
+    assert_eq!(manage.len(), 1, "{labels:?}");
+    ui.click(&snap, manage[0]);
+    assert_eq!(ui.app.tab, NavTab::Instances);
+    // The refusal scrolls inside its own area and can still be dismissed.
+    assert!(labels.iter().any(|(t, ..)| t == &refusal));
+    let dismiss = find(&labels, "Dismiss");
+    assert_eq!(dismiss.len(), 1);
+    assert!(dismiss[0].y > 640. * 0.5, "{dismiss:?}");
+    ui.click(&snap, dismiss[0]);
+    let labels = ui.frame(&snap, vec![]);
+    assert!(!labels.iter().any(|(t, ..)| t == &refusal));
+}

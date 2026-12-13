@@ -134,13 +134,18 @@ impl InstanceCgroup {
         {
             return frozen;
         }
-        self.freeze_requested()
+        self.freeze_requested().unwrap_or(false)
     }
 
-    pub fn freeze_requested(&self) -> bool {
-        fs::read_to_string(self.path.join("cgroup.freeze"))
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false)
+    pub fn freeze_requested(&self) -> Option<bool> {
+        match fs::read_to_string(self.path.join("cgroup.freeze"))
+            .ok()?
+            .trim()
+        {
+            "0" => Some(false),
+            "1" => Some(true),
+            _ => None,
+        }
     }
 
     /// `Some(true)` when processes live in this cgroup or below, `None` if the cgroup is missing.
@@ -491,6 +496,21 @@ mod tests {
         fs::write(cg.path.join("uid_0/cgroup.procs"), "junk\n").unwrap();
         assert_eq!(cg.list_pids(), None);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unreadable_freeze_request_is_distinct_from_thawed() {
+        let root = temp_dir("freezer-request");
+        let cg = InstanceCgroup::under_root(&root, "guest");
+        fs::create_dir_all(&cg.path).unwrap();
+        assert_eq!(cg.freeze_requested(), None);
+        fs::write(cg.path.join("cgroup.freeze"), "invalid").unwrap();
+        assert_eq!(cg.freeze_requested(), None);
+        for requested in [true, false] {
+            cg.set_frozen(requested).unwrap();
+            assert_eq!(cg.freeze_requested(), Some(requested));
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

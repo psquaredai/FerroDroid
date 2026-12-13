@@ -194,6 +194,7 @@ impl FerroDroidApp {
 
         let scale = (ctx.screen_rect().width() / 1586.).clamp(0.725, 1.15);
         self.navigation(ctx, snap, scale);
+        self.protection_alerts(ctx, snap);
         self.footer(ctx, snap, scale);
         self.messages(ctx, snap);
         egui::CentralPanel::default()

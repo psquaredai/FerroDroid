@@ -207,7 +207,25 @@ The FPS figures count frames presented by Android, including repeats. The test e
 
 ### Monitoring guest resources
 
-Hover over a guest card or instance row to see the task count, limits and warnings. The current limit is **8,192 tasks per guest**, including threads. The launcher warns at 90%. If the count keeps climbing, save your progress and stop the guest normally. Several guests can still exhaust the host’s resources.
+Hover over a guest card or instance row to see how many of its **8,192 tasks** are in use. Threads count toward this limit. The daemon checks each running guest about every two seconds, even when the launcher is closed.
+
+- **High load** means the guest is still running. Check the reason and save your progress.
+- **Overload protection unavailable** means the daemon cannot monitor this guest. Watch it yourself until monitoring recovers.
+- **Auto-paused** means the daemon froze the affected guest. Other guests keep running. Choose **Resume** to continue or **Stop** to shut it down. Unsaved progress may be lost on shutdown. From the CLI, use `ferrodroid instance thaw guest-1` or `ferrodroid instance stop guest-1` with your own ID.
+- **Automatic pause failed** means the daemon could not safely confirm a pause. Check the guest status and stop it if the problem persists. The daemon never automatically kills or resumes a guest in response to overload.
+
+If a group launch runs low on host RAM, the launcher skips the remaining guests. Guests already started stay running. Wait until Android finishes booting or free some RAM before retrying.
+
+<details>
+<summary>When does FerroDroid intervene?</summary>
+
+Before starting a guest, the daemon checks Linux `MemAvailable`. It leaves 10% of total RAM for the host, with a minimum reserve of 512 MiB and a maximum of 2 GiB. It budgets another 2 GiB per launch, or the configured hard memory limit if lower. Guests still starting or running within 15 seconds of reservation also count toward this estimate. This check cannot predict later demand from games or other programs.
+
+The daemon warns after two samples at 4,096 tasks or one at 7,168. Two consecutive samples at 7,168 or above can trigger a pause. Sustained growth toward the limit, repeated kernel task rejections and bursts of Android crash handlers can trigger earlier action. Brief crash handlers may escape sampling. See the [detection thresholds](crates/ferrodroid-daemon/src/overload.rs) for details.
+
+An automatic pause requires the same ownership and process checks as a manual freeze. The guest stays paused until you act. Resuming clears the samples and gives the guest ten seconds before monitoring resumes. The kernel task and memory limits remain in effect. Check `metrics.protection` in `ferrodroid instance status guest-1` for the current reason. Older daemons omit this field and do not provide automatic protection.
+
+</details>
 
 <details>
 <summary>How the daemon enforces limits and reports missing data</summary>

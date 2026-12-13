@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, anyhow};
 use ferrodroid_core::{
     DevicePreset, FerroPaths, InstanceConfig, LayoutMode,
-    backend::{InstanceState, InstanceStatus},
+    backend::{InstanceState, InstanceStatus, ProtectionState, ProtectionStatus},
     doctor::DiagnosticReport,
-    protocol::{DaemonRequest, DaemonResponse},
+    protocol::{DaemonRequest, DaemonResponse, LOW_HOST_MEMORY},
 };
 use ferrodroid_core::{
     guard::{self, RpcFailure},
@@ -151,6 +151,33 @@ impl UiSnapshot {
         self.live_status
             .values()
             .any(|s| guard::is_active(s.state) && s.recovery.is_none())
+    }
+
+    /// Overload protection reported for a live guest. Older daemons never report it, and
+    /// each refresh replaces it, so a healthy snapshot clears it.
+    pub fn protection(&self, id: &str) -> Option<&ProtectionStatus> {
+        let guest = self.live_status.get(id)?;
+        if !self.daemon_online || !self.status_available || guest.state == InstanceState::Stopped {
+            return None;
+        }
+        guest.metrics.protection.as_deref()
+    }
+
+    /// Guests with a protection notice, most urgent first.
+    pub fn protection_alerts(&self) -> Vec<(&InstanceStatus, &ProtectionStatus)> {
+        let mut alerts: Vec<_> = self
+            .live_status
+            .values()
+            .filter_map(|g| Some((g, self.protection(&g.id)?)))
+            .collect();
+        let rank = |p: &ProtectionStatus| match p.state {
+            ProtectionState::PauseFailed => 0,
+            ProtectionState::Paused => 1,
+            ProtectionState::Warning => 2,
+            ProtectionState::Unavailable => 3,
+        };
+        alerts.sort_by(|a, b| rank(a.1).cmp(&rank(b.1)).then_with(|| a.0.id.cmp(&b.0.id)));
+        alerts
     }
 
     pub fn total_memory_mb(&self) -> u64 {
@@ -334,10 +361,7 @@ fn handle_action(
             };
 
             let store = InstanceStore::new(paths.clone());
-            let mut started = 0usize;
-            let mut errors = Vec::new();
-            let mut unconfirmed = Vec::new();
-            for (i, id) in ids.iter().enumerate() {
+            let tally = launch_each(&ids, |i, id| {
                 set_busy(
                     state,
                     Some(format!("Booting `{id}` ({}/{})...", i + 1, ids.len())),
@@ -345,10 +369,7 @@ fn handle_action(
                 );
                 let cfg = match store.load(id) {
                     Ok(cfg) => cfg,
-                    Err(err) => {
-                        errors.push(format!("{id}: {err}"));
-                        continue;
-                    }
+                    Err(err) => return Outcome::Failed(err.to_string()),
                 };
                 let result = guard::rpc_call(
                     &paths.daemon_socket(),
@@ -358,28 +379,19 @@ fn handle_action(
                     },
                     Some(START_TIMEOUT),
                 );
-                match classify_start(result) {
-                    Outcome::Confirmed(_) => {
-                        started += 1;
-                        if ids.len() > 1 {
-                            std::thread::sleep(Duration::from_millis(800));
-                        }
-                    }
-                    Outcome::Failed(msg) => errors.push(format!("{id}: {msg}")),
-                    Outcome::Unknown(msg) => unconfirmed.push(format!("{id}: {msg}")),
+                let outcome = classify_start(result);
+                if matches!(outcome, Outcome::Confirmed(_)) && i + 1 < ids.len() {
+                    std::thread::sleep(Duration::from_millis(800));
                 }
-            }
+                outcome
+            });
 
             let mode = match compositor.mode {
                 LayoutMode::MultiGrid => "Multi-Grid",
                 LayoutMode::SingleWindows => "Single Window",
             };
-            let (is_error, msg) = batch_summary(
-                "Started",
-                started,
+            let (is_error, msg) = tally.summary(
                 ids.len(),
-                &errors,
-                &unconfirmed,
                 &format!("into {mode} — press F7 Audio, F8 Sync, F9 Grid/Single."),
             );
             set_banner(state, is_error, msg);
@@ -786,6 +798,62 @@ fn active_ids(live: &HashMap<String, InstanceStatus>) -> Vec<String> {
     ids
 }
 
+/// The daemon's host memory admission check refuses a launch with this prefix.
+fn is_low_memory(message: &str) -> bool {
+    message.trim_start().starts_with(LOW_HOST_MEMORY)
+}
+
+#[derive(Debug, Default)]
+struct LaunchTally {
+    started: usize,
+    errors: Vec<String>,
+    unconfirmed: Vec<String>,
+    /// Guests not attempted because the host reported low memory.
+    skipped: Vec<String>,
+}
+
+impl LaunchTally {
+    fn summary(&self, total: usize, success_suffix: &str) -> (bool, String) {
+        let (is_error, mut msg) = batch_summary(
+            "Started",
+            self.started,
+            total,
+            &self.errors,
+            &self.unconfirmed,
+            success_suffix,
+        );
+        if !self.skipped.is_empty() {
+            msg.push_str(&format!(
+                " Skipped {} after the low memory refusal: {}.",
+                self.skipped.len(),
+                self.skipped.join(", ")
+            ));
+        }
+        (is_error || !self.skipped.is_empty(), msg)
+    }
+}
+
+/// Starts guests in order. A low memory refusal ends the batch, so the launcher does not
+/// keep adding load while the host is short of memory; the rest can be retried later.
+fn launch_each(ids: &[String], mut start: impl FnMut(usize, &str) -> Outcome) -> LaunchTally {
+    let mut tally = LaunchTally::default();
+    for (i, id) in ids.iter().enumerate() {
+        match start(i, id) {
+            Outcome::Confirmed(_) => tally.started += 1,
+            Outcome::Failed(msg) => {
+                let low_memory = is_low_memory(&msg);
+                tally.errors.push(format!("{id}: {msg}"));
+                if low_memory {
+                    tally.skipped = ids[i + 1..].to_vec();
+                    break;
+                }
+            }
+            Outcome::Unknown(msg) => tally.unconfirmed.push(format!("{id}: {msg}")),
+        }
+    }
+    tally
+}
+
 /// Banner text for a batch: only confirmed successes are counted.
 fn batch_summary(
     verb: &str,
@@ -1080,6 +1148,92 @@ mod tests {
         assert!(err);
         assert!(msg.starts_with("Stopped 1 of 3"), "{msg}");
         assert!(msg.contains("Failed: b: busy") && msg.contains("Unconfirmed: c: no answer"));
+    }
+
+    #[test]
+    fn low_memory_refusal_ends_a_launch_batch_and_keeps_earlier_starts() {
+        let ids: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).into();
+        let low = "Low host memory. Only 900 MiB available. Free some RAM and retry.";
+        let mut attempted = Vec::new();
+        let tally = launch_each(&ids, |_, id| {
+            attempted.push(id.to_owned());
+            match id {
+                "a" => Outcome::Confirmed("a is Starting".into()),
+                "b" => Outcome::Failed("busy".into()),
+                _ => Outcome::Failed(low.into()),
+            }
+        });
+        assert_eq!(attempted, ["a", "b", "c"]);
+        assert_eq!(tally.started, 1);
+        assert_eq!(tally.skipped, ["d", "e"]);
+        let (err, msg) = tally.summary(ids.len(), "into Multi-Grid.");
+        assert!(err);
+        assert!(msg.starts_with("Started 1 of 5"), "{msg}");
+        assert!(msg.contains(&format!("c: {low}")), "{msg}");
+        assert!(
+            msg.ends_with("Skipped 2 after the low memory refusal: d, e."),
+            "{msg}"
+        );
+
+        // Other refusals and a low memory refusal on the last guest skip nothing.
+        let tally = launch_each(&ids[3..], |_, id| match id {
+            "d" => Outcome::Unknown("timeout".into()),
+            _ => Outcome::Failed(low.into()),
+        });
+        assert!(tally.skipped.is_empty());
+        assert_eq!((tally.unconfirmed.len(), tally.errors.len()), (1, 1));
+        assert!(!tally.summary(2, "").1.contains("Skipped"));
+        let tally = launch_each(&ids[..2], |_, id| Outcome::Confirmed(id.into()));
+        assert_eq!(tally.summary(2, "").1, "Started 2 instance(s).");
+        assert!(!is_low_memory("instance a: busy. Low host memory."));
+    }
+
+    #[test]
+    fn protection_alerts_are_ordered_and_clear_with_healthy_or_unknown_status() {
+        let mut snap = UiSnapshot {
+            daemon_online: true,
+            ..Default::default()
+        };
+        let guest = |id: &str, state, p: Option<ProtectionState>| {
+            let mut g = status(id, state);
+            g.metrics.protection = p.map(|state| {
+                Box::new(ProtectionStatus {
+                    state,
+                    message: format!("{id} notice"),
+                })
+            });
+            g
+        };
+        snap.update_guest_status(Some(guard::DaemonView::Online(vec![
+            guest("b", InstanceState::Running, Some(ProtectionState::Warning)),
+            guest("c", InstanceState::Frozen, Some(ProtectionState::Paused)),
+            guest("a", InstanceState::Running, Some(ProtectionState::Warning)),
+            guest(
+                "d",
+                InstanceState::Running,
+                Some(ProtectionState::PauseFailed),
+            ),
+            guest("e", InstanceState::Stopped, Some(ProtectionState::Paused)),
+            guest("f", InstanceState::Running, None),
+        ])));
+        let order: Vec<_> = snap
+            .protection_alerts()
+            .iter()
+            .map(|(g, _)| g.id.as_str())
+            .collect();
+        assert_eq!(order, ["d", "c", "a", "b"]);
+        assert_eq!(snap.protection("c").unwrap().message, "c notice");
+        snap.update_guest_status(Some(guard::DaemonView::Unknown("lost".into())));
+        assert!(snap.protection_alerts().is_empty());
+        // An older daemon omits the field entirely.
+        let old: InstanceStatus = serde_json::from_value(serde_json::json!({
+            "id": "c", "name": "c", "backend": "linux_container", "state": "frozen",
+            "recovery": null, "ip_address": "", "adb_port": 0, "wayland_socket": null,
+            "metrics": {"memory_current_bytes": 0, "cpu_usage_usec": 0, "pid": null, "current_fps": 0.0}
+        }))
+        .unwrap();
+        snap.update_guest_status(Some(guard::DaemonView::Online(vec![old])));
+        assert!(snap.protection_alerts().is_empty());
     }
 
     #[test]

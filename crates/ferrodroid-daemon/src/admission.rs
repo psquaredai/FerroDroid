@@ -2,6 +2,7 @@
 //! memory allocation. The kernel still enforces the per-guest hard limit.
 use anyhow::{Context, Result, bail, ensure};
 use ferrodroid_core::ResourceLimits;
+use ferrodroid_core::protocol::LOW_HOST_MEMORY;
 use std::path::Path;
 
 pub(crate) struct HostMemory {
@@ -51,7 +52,7 @@ impl HostMemory {
             .saturating_add(pending_mib);
         if self.available_mib < required {
             bail!(
-                "Low host memory. Only {} MiB available. Starting this guest needs {required} MiB including {} MiB for the host, {boot} MiB for this launch and {pending_mib} MiB for recent launches. Wait for other guests to finish booting or free some RAM and retry.",
+                "{LOW_HOST_MEMORY} Only {} MiB available. Starting this guest needs {required} MiB including {} MiB for the host, {boot} MiB for this launch and {pending_mib} MiB for recent launches. Wait for other guests to finish booting or free some RAM and retry.",
                 self.available_mib,
                 self.reserve_mib
             );

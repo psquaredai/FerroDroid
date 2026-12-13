@@ -1,7 +1,7 @@
 use crate::admission::{HostMemory, boot_mib};
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
-use ferrodroid_core::backend::MemorySource;
+use ferrodroid_core::backend::{MemorySource, ProtectionState, ProtectionStatus};
 use ferrodroid_core::{
     BackendKind, EmulatorBackend, FerroPaths, InstanceConfig, InstanceMetrics, InstanceState,
     InstanceStatus, ResourceLimits, validation,
@@ -29,8 +29,13 @@ use tracing::{info, warn};
 
 use crate::cgroups::coverage::{self, GuestSample, GuestTarget, LimitFiles, ScanDepth};
 use crate::cgroups::{self, InstanceCgroup};
+use crate::overload::{Detector, Sample};
 use crate::recovery::{self, Evidence, Leftover, OwnershipRecord, RecordStore};
 use crate::{binderfs, net, overlayfs, props};
+
+mod protection;
+
+use protection::{OverloadJudge, Protection, spawn_overload_monitor};
 
 /// Number of distinct container IPs (`10.177.0.<slot % 250 + 2>`); slots that share an IP
 /// share one reservation.
@@ -189,6 +194,17 @@ trait ContainerHost: Send + Sync + 'static {
     fn kill_cgroup(&self, instance_id: &str) -> Result<()>;
     fn set_frozen(&self, instance_id: &str, frozen: bool) -> Result<()>;
     fn is_frozen(&self, instance_id: &str) -> bool;
+    /// The freezer state the kernel confirms, or `None` when it cannot be read.
+    fn frozen_state(&self, instance_id: &str) -> Option<bool>;
+    /// A freeze of the instance cgroup is requested, confirmed or not.
+    fn freeze_requested(&self, instance_id: &str) -> Option<bool>;
+    /// Only a confirmed thaw with no pending freeze permits helper startup.
+    fn freezer_active(&self, id: &str) -> Option<bool> {
+        Some(self.frozen_state(id)? || self.freeze_requested(id)?)
+    }
+    /// `nsenter` into the guest of `pid`. The helper joins the instance cgroup before exec,
+    /// so it hangs if that cgroup is frozen: start it only through `Inner::launch_helper`.
+    fn guest_helper(&self, instance_id: &str, pid: u32) -> Result<tokio::process::Command>;
     fn spawn_init(&self, spec: &ContainerSpawnSpec, timeout: Duration) -> Result<ProcIdentity>;
     fn pid_namespace(&self, process: &ProcIdentity) -> Option<PathBuf>;
     fn attach_network(&self, config: &InstanceConfig, pid: u32) -> Result<()>;
@@ -205,6 +221,12 @@ trait ContainerHost: Send + Sync + 'static {
     fn read_limits(&self, instance_id: &str) -> LimitFiles;
     fn memory_current_bytes(&self, instance_id: &str) -> Option<u64>;
     fn cpu_usage_usec(&self, instance_id: &str) -> u64;
+    /// Cheap overload counters of one running guest, without a sweep over `/proc`.
+    fn overload_sample(&self, instance_id: &str, namespace: &Path) -> Result<Sample>;
+    /// A fresh overload policy for one guest generation.
+    fn overload_judge(&self) -> Box<dyn OverloadJudge> {
+        Box::new(Detector::default())
+    }
     /// What remains on the host of a guest this daemon does not own: the recorded `init`,
     /// a populated cgroup and mounts below `instance_runtime_dir`. Must not change anything.
     fn leftover_evidence(
@@ -213,8 +235,10 @@ trait ContainerHost: Send + Sync + 'static {
         instance_runtime_dir: &Path,
         init: Option<ProcIdentity>,
     ) -> Evidence;
-    /// Called once the instance is registered as running (inside the Tokio runtime).
-    fn after_start(&self, _instance_id: &str, _process: ProcIdentity) {}
+    /// Android `init` needs its `/dev/input` FIFOs opened once after start.
+    fn unblocks_input_fifos(&self) -> bool {
+        false
+    }
 }
 
 struct LinuxHost {
@@ -315,6 +339,21 @@ impl ContainerHost for LinuxHost {
         InstanceCgroup::for_instance(instance_id).is_frozen()
     }
 
+    fn frozen_state(&self, instance_id: &str) -> Option<bool> {
+        let events = InstanceCgroup::for_instance(instance_id)
+            .path
+            .join("cgroup.events");
+        cgroups::parse_cgroup_events(&std::fs::read_to_string(events).ok()?).frozen
+    }
+
+    fn freeze_requested(&self, instance_id: &str) -> Option<bool> {
+        InstanceCgroup::for_instance(instance_id).freeze_requested()
+    }
+
+    fn guest_helper(&self, instance_id: &str, pid: u32) -> Result<tokio::process::Command> {
+        guest_command(instance_id, pid)
+    }
+
     fn spawn_init(&self, spec: &ContainerSpawnSpec, timeout: Duration) -> Result<ProcIdentity> {
         let procs = InstanceCgroup::for_instance(&spec.instance_id).procs_path();
         let pid = spawn_android_init(spec, &procs, timeout)?;
@@ -385,6 +424,14 @@ impl ContainerHost for LinuxHost {
         InstanceCgroup::for_instance(instance_id).read_cpu_usage_usec()
     }
 
+    fn overload_sample(&self, instance_id: &str, namespace: &Path) -> Result<Sample> {
+        crate::overload::read_sample(
+            &InstanceCgroup::for_instance(instance_id),
+            &self.proc_root,
+            namespace,
+        )
+    }
+
     fn leftover_evidence(
         &self,
         instance_id: &str,
@@ -399,37 +446,8 @@ impl ContainerHost for LinuxHost {
         )
     }
 
-    fn after_start(&self, instance_id: &str, process: ProcIdentity) {
-        // Android 13's `init` (`keychords.cpp`) watches `/dev/input` via inotify and opens
-        // Waydroid's newly created `wl_*_events` FIFOs without O_NONBLOCK, pausing PID 1 in
-        // `wait_for_partner`. Briefly opening the write end once the FIFOs appear unblocks
-        // `init` automatically so every boot completes in ~6-9 seconds without intervention.
-        let proc_root = self.proc_root.clone();
-        let instance = instance_id.to_string();
-        tokio::spawn(async move {
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(400)).await;
-                if !process.is_alive(&proc_root) {
-                    return;
-                }
-                let Ok(mut helper) = guest_command(&instance, process.pid) else {
-                    return;
-                };
-                let ok = helper.args([
-                        "/system/bin/sh",
-                        "-c",
-                        "[ -p /dev/input/wl_touch_events ] && for p in /dev/input/wl_*_events; do (exec 3>\"$p\" &) ; done",
-                    ])
-                    .status()
-                    .await
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if ok {
-                    info!(instance = %instance, "unblocked Android init /dev/input FIFOs automatically");
-                    return;
-                }
-            }
-        });
+    fn unblocks_input_fifos(&self) -> bool {
+        true
     }
 }
 
@@ -499,6 +517,10 @@ struct Timing {
     poll: Duration,
     exit_monitor: Duration,
     spawn_timeout: Duration,
+    /// Cadence of the overload monitor of each running guest.
+    overload_monitor: Duration,
+    /// No overload observation for this long after a thaw.
+    overload_grace: Duration,
 }
 
 impl Default for Timing {
@@ -510,6 +532,8 @@ impl Default for Timing {
             poll: Duration::from_millis(50),
             exit_monitor: Duration::from_secs(1),
             spawn_timeout: Duration::from_secs(30),
+            overload_monitor: Duration::from_secs(2),
+            overload_grace: Duration::from_secs(10),
         }
     }
 }
@@ -558,6 +582,7 @@ struct Entry {
     resources: Resources,
     wayland_socket: Option<String>,
     last_error: Option<String>,
+    protection: Protection,
 }
 
 struct Snapshot {
@@ -567,6 +592,7 @@ struct Snapshot {
     pid_namespace: Option<PathBuf>,
     cgroup: bool,
     wayland_socket: Option<String>,
+    protection: Option<ProtectionStatus>,
 }
 
 struct Inner {
@@ -717,32 +743,28 @@ impl LinuxContainerBackend {
         if args.is_empty() {
             bail!("exec command cannot be empty");
         }
-        let process = {
-            let registry = lock(&self.inner.registry);
-            match registry.get(instance_id) {
-                Some(entry) if entry.phase != Phase::Running => {
-                    bail!("instance `{instance_id}` is {}", entry.phase.label());
-                }
-                Some(entry) => Some(entry.resources.process),
-                None => None,
-            }
-        };
-        let Some(process) = process else {
-            return Err(self
-                .inner
-                .absent_error(instance_id, "cannot run a command", false)
-                .await);
-        };
-        let Some(process) = process.filter(|p| self.inner.host.is_alive(p)) else {
-            bail!("instance `{instance_id}` init process is no longer alive");
-        };
-
-        let output = guest_command(instance_id, process.pid)?
-            .args(args)
-            .env("PATH", "/system/bin:/vendor/bin:/sbin")
-            .env("ANDROID_ROOT", "/system")
-            .env("ANDROID_DATA", "/data")
-            .output()
+        let inner = Arc::clone(&self.inner);
+        let id = instance_id.to_string();
+        let args = args.to_vec();
+        // Detached: the operation lock must stay held until the helper has exec'd.
+        let child = detached(async move {
+            inner
+                .launch_helper(&id, None, move |command| {
+                    command
+                        .args(args)
+                        .env("PATH", "/system/bin:/vendor/bin:/sbin")
+                        .env("ANDROID_ROOT", "/system")
+                        .env("ANDROID_DATA", "/data")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped());
+                })
+                .await
+        })
+        .await?;
+        // Awaited without the operation lock, so stop and thaw stay responsive.
+        let output = child
+            .wait_with_output()
             .await
             .context("failed to invoke nsenter")?;
 
@@ -1079,6 +1101,7 @@ impl Inner {
                 resources: Resources::default(),
                 wayland_socket: wayland_socket.map(str::to_string),
                 last_error: None,
+                protection: Protection::default(),
             },
         );
         Ok(generation)
@@ -1118,9 +1141,22 @@ impl Inner {
 
         match outcome {
             Ok(process) => {
-                self.with_entry(&id, generation, |entry| entry.phase = Phase::Running);
-                self.host.after_start(&id, process);
+                let namespace = self
+                    .with_entry(&id, generation, |entry| {
+                        entry.phase = Phase::Running;
+                        entry.resources.pid_namespace.clone()
+                    })
+                    .flatten();
+                if self.host.unblocks_input_fifos() {
+                    spawn_input_unblocker(
+                        &self,
+                        id.clone(),
+                        generation,
+                        Duration::from_millis(400),
+                    );
+                }
                 spawn_exit_monitor(&self, id.clone(), generation, process);
+                spawn_overload_monitor(&self, id.clone(), generation, process, namespace);
                 let status = self.status_of(&id).await?;
                 info!(
                     instance = %id,
@@ -1306,13 +1342,14 @@ impl Inner {
                     entry.phase.label()
                 ),
                 Some(entry) => Some((
+                    entry.generation,
                     entry.resources.process,
                     entry.resources.pid_namespace.clone(),
                 )),
                 None => None,
             }
         };
-        let Some((process, namespace)) = found else {
+        let Some((generation, process, namespace)) = found else {
             let action = if frozen {
                 "cannot freeze"
             } else {
@@ -1324,7 +1361,14 @@ impl Inner {
             bail!("instance `{id}` is not running (Android init has exited)");
         }
         if !frozen {
-            return self.thaw_confirmed(&id).await;
+            self.thaw_confirmed(&id).await?;
+            // A resume ends any overload decision and restarts its observation.
+            let grace = self.timing.overload_grace;
+            // Without a namespace no monitor could start. Keep its notice on thaw.
+            if namespace.is_some() {
+                self.with_entry(&id, generation, |entry| entry.protection.resumed(grace));
+            }
+            return Ok(());
         }
 
         let Some(namespace) = namespace else {
@@ -1332,15 +1376,26 @@ impl Inner {
                 "cannot freeze `{id}`: its PID namespace is unknown, so the processes the freezer would stop cannot be checked. Nothing was changed."
             );
         };
-        if let Some(reason) = self.freeze_blocker(&id, &namespace).await {
+        self.freeze_exact(&id, &namespace).await?;
+        self.with_entry(&id, generation, |entry| entry.protection.paused_manually());
+        Ok(())
+    }
+
+    /// Freezes exactly the guest in `namespace` or nothing: refused unless the instance
+    /// cgroup holds exactly the guest's processes, withdrawn again on any later failure.
+    /// The caller holds the operation lock and has checked the generation.
+    async fn freeze_exact(&self, id: &str, namespace: &Path) -> Result<()> {
+        if let Some(reason) = self.freeze_blocker(id, namespace).await {
             bail!("cannot freeze `{id}`: {reason}. Nothing was changed.");
         }
 
-        let failure = match self.host.set_frozen(&id, true) {
+        let failure = match self.host.set_frozen(id, true) {
             Err(err) => format!("{err:#}"),
             Ok(()) => {
                 let confirmed = self
-                    .wait_until(self.timing.freeze_confirm, || self.host.is_frozen(&id))
+                    .wait_until(self.timing.freeze_confirm, || {
+                        self.host.frozen_state(id) == Some(true)
+                    })
                     .await;
                 if !confirmed {
                     format!(
@@ -1349,7 +1404,7 @@ impl Inner {
                     )
                 } else {
                     // A process may have left the instance cgroup while the freeze settled.
-                    match self.freeze_blocker(&id, &namespace).await {
+                    match self.freeze_blocker(id, namespace).await {
                         None => return Ok(()),
                         Some(reason) => format!("after freezing, {reason}"),
                     }
@@ -1358,7 +1413,7 @@ impl Inner {
         };
 
         // Never leave a guest partly frozen behind an error.
-        match self.thaw_confirmed(&id).await {
+        match self.thaw_confirmed(id).await {
             Ok(()) => bail!(
                 "could not freeze `{id}`: {failure}. The freeze was withdrawn and the guest keeps running."
             ),
@@ -1371,15 +1426,83 @@ impl Inner {
     async fn thaw_confirmed(&self, id: &str) -> Result<()> {
         self.host.set_frozen(id, false)?;
         let confirmed = self
-            .wait_until(self.timing.freeze_confirm, || !self.host.is_frozen(id))
+            .wait_until(self.timing.freeze_confirm, || {
+                self.host.freezer_active(id) == Some(false)
+            })
             .await;
         if !confirmed {
             bail!(
-                "instance `{id}` was not confirmed thawed within {:?}",
+                "instance `{id}` was not confirmed resumed within {:?} and may still be paused; run thaw again, or stop it",
                 self.timing.freeze_confirm
             );
         }
         Ok(())
+    }
+
+    /// Starts a helper inside the guest (of exactly `generation`, if given). The helper
+    /// joins the instance cgroup before exec and would hang in a frozen one, so the checks
+    /// and the launch run under the operation lock that every freeze takes. The caller
+    /// awaits the helper itself, without the lock.
+    async fn launch_helper(
+        self: &Arc<Self>,
+        id: &str,
+        generation: Option<u64>,
+        configure: impl FnOnce(&mut tokio::process::Command) + Send,
+    ) -> Result<tokio::process::Child> {
+        let _op = self.lock_op(id).await;
+        let found = {
+            let registry = lock(&self.registry);
+            match registry.get(id) {
+                Some(entry) if generation.is_some_and(|g| g != entry.generation) => {
+                    bail!("instance `{id}` was restarted")
+                }
+                Some(entry) if entry.phase != Phase::Running => {
+                    bail!("instance `{id}` is {}", entry.phase.label())
+                }
+                Some(entry) => Some((
+                    entry.resources.process,
+                    entry.protection.state() == Some(ProtectionState::Paused),
+                )),
+                None => None,
+            }
+        };
+        let Some((process, auto_paused)) = found else {
+            return Err(self.absent_error(id, "cannot run a command", false).await);
+        };
+        if auto_paused {
+            bail!(
+                "instance `{id}` was paused automatically because of an overload; resume (thaw) it first, or stop it"
+            );
+        }
+        let host = Arc::clone(&self.host);
+        let probe_id = id.to_string();
+        let (alive, frozen) = tokio::task::spawn_blocking(move || {
+            (
+                process.is_some_and(|p| host.is_alive(&p)),
+                host.freezer_active(&probe_id),
+            )
+        })
+        .await
+        .map_err(|err| anyhow!("guest state check failed: {err}"))?;
+        let Some(process) = process.filter(|_| alive) else {
+            bail!("instance `{id}` init process is no longer alive");
+        };
+        match frozen {
+            Some(false) => {}
+            None => bail!(
+                "cannot run a command in `{id}`: whether it is paused cannot be confirmed. Nothing was started; resume (thaw) it if its status shows it paused, or stop it"
+            ),
+            _ => bail!(
+                "instance `{id}` is paused; resume (thaw) it first, then run the command again"
+            ),
+        }
+        let mut command = self.host.guest_helper(id, process.pid)?;
+        configure(&mut command);
+        // `spawn` blocks until the helper has exec'd; keep that off the async workers.
+        tokio::task::spawn_blocking(move || command.spawn())
+            .await
+            .map_err(|err| anyhow!("guest helper launch failed: {err}"))?
+            .context("failed to invoke nsenter")
     }
 
     /// Why freezing the instance cgroup would not stop exactly this guest, if anything.
@@ -1606,6 +1729,7 @@ impl Inner {
                 pid_namespace: entry.resources.pid_namespace.clone(),
                 cgroup: entry.resources.cgroup,
                 wayland_socket: entry.wayland_socket.clone(),
+                protection: entry.protection.status.clone(),
             })
             .collect();
         drop(registry);
@@ -1705,7 +1829,10 @@ impl Inner {
                         pid: snap.process.filter(|_| alive).map(|p| p.pid),
                         current_fps: 0.0,
                         coverage: report.map(Box::new),
-                        protection: None,
+                        protection: snap
+                            .protection
+                            .filter(|_| snap.phase == Phase::Running)
+                            .map(Box::new),
                     },
                 }
             })
@@ -1759,6 +1886,46 @@ fn spawn_exit_monitor(inner: &Arc<Inner>, id: String, generation: u64, process: 
             }
             inner.reclaim_after_exit(&id, generation, process).await;
             return;
+        }
+    });
+}
+
+/// Android 13's `init` (`keychords.cpp`) watches `/dev/input` via inotify and opens
+/// Waydroid's newly created `wl_*_events` FIFOs without O_NONBLOCK, pausing PID 1 in
+/// `wait_for_partner`. Briefly opening the write end once the FIFOs appear unblocks `init`
+/// automatically so every boot completes in ~6-9 seconds without intervention. Attempts
+/// during an automatic pause must not exhaust the boot retry budget.
+fn spawn_input_unblocker(inner: &Arc<Inner>, id: String, generation: u64, interval: Duration) {
+    let weak = Arc::downgrade(inner);
+    tokio::spawn(async move {
+        let mut attempts = 0;
+        while attempts < 20 {
+            tokio::time::sleep(interval).await;
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            match inner.with_entry(&id, generation, |e| (e.phase, e.protection.state())) {
+                Some((Phase::Running, Some(ProtectionState::Paused))) => continue,
+                Some((Phase::Running, _)) => attempts += 1,
+                _ => return,
+            }
+            let launched = inner
+                .launch_helper(&id, Some(generation), |command| {
+                    command.args([
+                        "/system/bin/sh",
+                        "-c",
+                        "[ -p /dev/input/wl_touch_events ] && for p in /dev/input/wl_*_events; do (exec 3>\"$p\" &) ; done",
+                    ]);
+                })
+                .await;
+            drop(inner);
+            let Ok(mut helper) = launched else {
+                continue;
+            };
+            if helper.wait().await.is_ok_and(|status| status.success()) {
+                info!(instance = %id, "unblocked Android init /dev/input FIFOs automatically");
+                return;
+            }
         }
     });
 }
@@ -2316,6 +2483,7 @@ fn bind_file(src: &Path, dst: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overload::Decision;
     use ferrodroid_core::DevicePreset;
     use std::collections::HashSet;
 
@@ -2366,6 +2534,18 @@ mod tests {
         limits: HashMap<String, ResourceLimits>,
         /// Limit files that differ from what was written.
         limit_files: HashMap<String, LimitFiles>,
+        /// Overload counters by instance (default: an idle guest).
+        overload: HashMap<String, Sample>,
+        /// Instances whose overload counters cannot be read.
+        overload_fail: HashSet<String>,
+        overload_reads: HashMap<String, usize>,
+        /// Membership checks; routine overload monitoring must not need any.
+        membership_scans: usize,
+        judges: usize,
+        /// Instances whose freezer state cannot be read.
+        freezer_unreadable: HashSet<String>,
+        /// Guest helpers handed out for launch.
+        helpers: usize,
     }
 
     #[derive(Default)]
@@ -2373,6 +2553,29 @@ mod tests {
         state: Mutex<FakeState>,
         spawn_delay: Duration,
         sample_delay: Duration,
+        overload_delay: Duration,
+        /// Use the production overload detector instead of `ScriptedJudge`.
+        real_detector: bool,
+        /// Host program standing in for `nsenter` (default `/usr/bin/echo`).
+        helper_program: Option<&'static str>,
+    }
+
+    /// Warns from 4000 tasks and pauses on the second sample in a row with 8000 or more.
+    #[derive(Default)]
+    struct ScriptedJudge {
+        high: u32,
+    }
+
+    impl OverloadJudge for ScriptedJudge {
+        fn observe(&mut self, _now: Instant, sample: Sample) -> Decision {
+            let tasks = sample.tasks;
+            self.high = if tasks >= 8000 { self.high + 1 } else { 0 };
+            match tasks {
+                _ if self.high >= 2 => Decision::Pause(format!("{tasks} tasks near the limit")),
+                4000.. => Decision::Warn(format!("{tasks} tasks")),
+                _ => Decision::Healthy,
+            }
+        }
     }
 
     impl FakeHost {
@@ -2579,6 +2782,29 @@ mod tests {
             st.frozen.contains(instance_id) && !st.freeze_stuck.contains(instance_id)
         }
 
+        fn frozen_state(&self, instance_id: &str) -> Option<bool> {
+            let unreadable = self.st().freezer_unreadable.contains(instance_id);
+            (!unreadable).then(|| self.is_frozen(instance_id))
+        }
+
+        fn freeze_requested(&self, instance_id: &str) -> Option<bool> {
+            Some(self.st().frozen.contains(instance_id))
+        }
+
+        fn guest_helper(&self, instance_id: &str, pid: u32) -> Result<tokio::process::Command> {
+            let mut st = self.st();
+            let init = st.procs.get(&pid);
+            assert!(init.is_some_and(|p| p.alive && p.instance == instance_id));
+            assert!(
+                !st.frozen.contains(instance_id),
+                "helper launched into a frozen cgroup"
+            );
+            st.helpers += 1;
+            Ok(tokio::process::Command::new(
+                self.helper_program.unwrap_or("/usr/bin/echo"),
+            ))
+        }
+
         fn spawn_init(
             &self,
             spec: &ContainerSpawnSpec,
@@ -2689,7 +2915,8 @@ mod tests {
         }
 
         fn scan_membership(&self, instance_id: &str, namespace: &Path) -> GuestSample {
-            let st = self.st();
+            let mut st = self.st();
+            st.membership_scans += 1;
             let found = st.procs.iter().any(|(pid, p)| {
                 p.alive
                     && p.instance == instance_id
@@ -2720,6 +2947,31 @@ mod tests {
 
         fn cpu_usage_usec(&self, _instance_id: &str) -> u64 {
             5
+        }
+
+        fn overload_sample(&self, instance_id: &str, namespace: &Path) -> Result<Sample> {
+            std::thread::sleep(self.overload_delay);
+            let mut st = self.st();
+            let own = st.procs.iter().any(|(pid, p)| {
+                p.instance == instance_id && namespace == Path::new(&format!("pid:[{pid}]"))
+            });
+            assert!(own, "sampled a namespace of another guest");
+            *st.overload_reads
+                .entry(instance_id.to_string())
+                .or_default() += 1;
+            if st.overload_fail.contains(instance_id) {
+                bail!("simulated counter failure");
+            }
+            Ok(st.overload.get(instance_id).cloned().unwrap_or_default())
+        }
+
+        fn overload_judge(&self) -> Box<dyn OverloadJudge> {
+            self.st().judges += 1;
+            if self.real_detector {
+                Box::new(Detector::default())
+            } else {
+                Box::new(ScriptedJudge::default())
+            }
         }
 
         fn leftover_evidence(
@@ -2786,6 +3038,8 @@ mod tests {
             poll: Duration::from_millis(5),
             exit_monitor: Duration::from_millis(10),
             spawn_timeout: Duration::from_secs(1),
+            overload_monitor: Duration::from_millis(10),
+            overload_grace: Duration::from_millis(150),
         }
     }
 
@@ -3632,6 +3886,502 @@ mod tests {
         for id in ["half", "other"] {
             fx.backend.stop(id, true).await.unwrap();
         }
+        fx.host.assert_baseline();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Overload protection
+    // -----------------------------------------------------------------------------------------
+
+    impl Fixture {
+        fn load(&self, id: &str, tasks: u64) {
+            let sample = Sample {
+                tasks,
+                ..Sample::default()
+            };
+            self.host.st().overload.insert(id.to_string(), sample);
+        }
+
+        fn protection(&self, id: &str) -> Option<ProtectionState> {
+            lock(&self.backend.inner.registry)
+                .get(id)
+                .and_then(|entry| entry.protection.state())
+        }
+
+        fn overload_reads(&self, id: &str) -> usize {
+            self.host.st().overload_reads.get(id).copied().unwrap_or(0)
+        }
+
+        async fn protection_status(&self, id: &str) -> (InstanceState, Option<ProtectionStatus>) {
+            let status = self.backend.status(id).await.unwrap();
+            (status.state, status.metrics.protection.map(|p| *p))
+        }
+
+        async fn protection_message(&self, id: &str) -> String {
+            self.protection_status(id).await.1.unwrap().message
+        }
+    }
+
+    async fn ticks(n: u32) {
+        tokio::time::sleep(fast_timing().overload_monitor * n).await;
+    }
+
+    #[tokio::test]
+    async fn overload_pauses_only_that_guest_and_resume_clears_it() {
+        let fx = fixture("overload-pause");
+        fx.backend.start(&config("storm", 60), None).await.unwrap();
+        fx.backend.start(&config("calm", 61), None).await.unwrap();
+        fx.load("calm", 1500);
+        fx.load("storm", 9000);
+        assert!(wait_for(|| fx.protection("storm") == Some(ProtectionState::Paused)).await);
+
+        let (state, protection) = fx.protection_status("storm").await;
+        assert_eq!(state, InstanceState::Frozen);
+        let message = protection.unwrap().message;
+        for expected in [
+            "Paused automatically: 9000 tasks near the limit",
+            "Nothing was stopped or deleted",
+            "resume (thaw)",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        assert_eq!(
+            fx.protection_status("calm").await,
+            (InstanceState::Running, None)
+        );
+        {
+            let st = fx.host.st();
+            assert!(st.signals.is_empty(), "nothing is signalled");
+            assert_eq!(st.frozen, HashSet::from(["storm".to_string()]));
+            assert_eq!(st.membership_scans, 2, "checked before and after freezing");
+        }
+        assert_eq!(fx.host.alive_count(), 2);
+
+        // The pause holds while the load persists: no sampling and no automatic resume.
+        let reads = fx.overload_reads("storm");
+        ticks(6).await;
+        assert_eq!(fx.overload_reads("storm"), reads);
+        assert!(fx.host.st().frozen.contains("storm"));
+
+        // A resume clears the decision and restarts observation after a grace.
+        let judges = fx.host.st().judges;
+        let resumed = Instant::now();
+        fx.backend.thaw("storm").await.unwrap();
+        assert_eq!(
+            fx.protection_status("storm").await,
+            (InstanceState::Running, None)
+        );
+        ticks(2).await;
+        if resumed.elapsed() < fast_timing().overload_grace {
+            assert_eq!(
+                fx.protection("storm"),
+                None,
+                "paused again within the grace"
+            );
+        }
+        assert!(wait_for(|| fx.protection("storm") == Some(ProtectionState::Paused)).await);
+        assert!(
+            fx.host.st().judges > judges,
+            "observations restart after a resume"
+        );
+
+        // Stop works on an automatically paused guest and ends its monitor.
+        fx.backend.stop("storm", false).await.unwrap();
+        fx.backend.stop("calm", false).await.unwrap();
+        fx.host.assert_baseline();
+        let reads = fx.overload_reads("storm");
+        ticks(6).await;
+        assert_eq!(
+            fx.overload_reads("storm"),
+            reads,
+            "monitor ends with its guest"
+        );
+        assert!(lock(&fx.backend.inner.op_locks).is_empty());
+    }
+
+    #[tokio::test]
+    async fn overload_warning_needs_no_scans_and_clears_when_healthy() {
+        let fx = fixture("overload-warn");
+        fx.backend.start(&config("warm", 62), None).await.unwrap();
+        let scans = |fx: &Fixture| {
+            let st = fx.host.st();
+            (st.membership_scans, st.pss_scans)
+        };
+        let before = scans(&fx);
+        fx.load("warm", 5000);
+        assert!(wait_for(|| fx.protection("warm") == Some(ProtectionState::Warning)).await);
+        assert_eq!(
+            scans(&fx),
+            before,
+            "routine monitoring needs no broad scans"
+        );
+        assert!(fx.host.st().frozen.is_empty());
+
+        let (state, protection) = fx.protection_status("warm").await;
+        assert_eq!(state, InstanceState::Running);
+        let message = protection.unwrap().message;
+        assert!(
+            message.contains("5000 tasks") && message.contains("keeps running"),
+            "{message}"
+        );
+        fx.load("warm", 1500);
+        assert!(wait_for(|| fx.protection("warm").is_none()).await);
+        fx.backend.stop("warm", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn manual_pause_is_never_taken_over_or_resumed() {
+        let fx = fixture("overload-manual");
+        fx.backend.start(&config("held", 63), None).await.unwrap();
+        fx.load("held", 5000);
+        assert!(wait_for(|| fx.protection("held") == Some(ProtectionState::Warning)).await);
+        fx.backend.freeze("held").await.unwrap();
+        fx.load("held", 9000);
+        ticks(2).await;
+        let reads = fx.overload_reads("held");
+        ticks(6).await;
+        assert_eq!(
+            fx.overload_reads("held"),
+            reads,
+            "a paused guest is not sampled"
+        );
+        assert_eq!(
+            fx.protection("held"),
+            None,
+            "the manual pause replaces the warning"
+        );
+        {
+            let st = fx.host.st();
+            assert_eq!(st.membership_scans, 2, "only the manual freeze checked");
+            assert!(st.frozen.contains("held"));
+        }
+
+        // Only after the manual resume does protection act again.
+        fx.backend.thaw("held").await.unwrap();
+        assert_eq!(fx.protection("held"), None);
+        assert!(wait_for(|| fx.protection("held") == Some(ProtectionState::Paused)).await);
+        fx.backend.stop("held", true).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn unsafe_or_failed_pause_changes_nothing_and_is_not_retried() {
+        let fx = fixture("overload-unsafe");
+        fx.backend.start(&config("leaky", 64), None).await.unwrap();
+        fx.host.add_member("leaky", Some("/uid_1047/pid_90"));
+        fx.load("leaky", 9000);
+        assert!(wait_for(|| fx.protection("leaky") == Some(ProtectionState::PauseFailed)).await);
+        let message = fx.protection_message("leaky").await;
+        for expected in [
+            "Overload detected (9000 tasks near the limit)",
+            "outside the instance cgroup",
+            "Nothing was changed",
+            "stop the instance",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+        ticks(6).await;
+        {
+            let st = fx.host.st();
+            assert_eq!(
+                st.membership_scans, 1,
+                "not retried while the overload lasts"
+            );
+            assert!(st.frozen.is_empty() && st.signals.is_empty());
+        }
+
+        // Healthy again re-arms it; a freeze the kernel does not confirm is withdrawn.
+        fx.load("leaky", 1500);
+        assert!(wait_for(|| fx.protection("leaky").is_none()).await);
+        fx.host.st().members.clear();
+        fx.host.st().freeze_stuck.insert("leaky".into());
+        fx.load("leaky", 9000);
+        assert!(wait_for(|| fx.protection("leaky") == Some(ProtectionState::PauseFailed)).await);
+        let message = fx.protection_message("leaky").await;
+        assert!(message.contains("withdrawn"), "{message}");
+        assert!(fx.host.st().frozen.is_empty());
+
+        // A thaw re-arms it too; processes of others in the cgroup are never frozen.
+        {
+            let mut st = fx.host.st();
+            st.freeze_stuck.clear();
+            st.foreign.insert("leaky".into());
+        }
+        fx.backend.thaw("leaky").await.unwrap();
+        assert_eq!(fx.protection("leaky"), None);
+        assert!(wait_for(|| fx.protection("leaky") == Some(ProtectionState::PauseFailed)).await);
+        let message = fx.protection_message("leaky").await;
+        assert!(message.contains("do not belong to the guest"), "{message}");
+        assert!(fx.host.st().frozen.is_empty());
+        fx.backend.stop("leaky", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn unreadable_counters_warn_and_never_pause() {
+        let fx = fixture("overload-blind");
+        fx.backend.start(&config("blind", 65), None).await.unwrap();
+        fx.host.st().overload_fail.insert("blind".into());
+        fx.load("blind", 9000);
+        assert!(wait_for(|| fx.protection("blind") == Some(ProtectionState::Unavailable)).await);
+        let message = fx.protection_message("blind").await;
+        assert!(
+            message.contains("cannot check this guest")
+                && message.contains("simulated counter failure"),
+            "{message}"
+        );
+        ticks(6).await;
+        assert_eq!(fx.protection("blind"), Some(ProtectionState::Unavailable));
+        assert_eq!(fx.host.st().membership_scans, 0);
+
+        fx.host.st().overload_fail.clear();
+        assert!(wait_for(|| fx.protection("blind") == Some(ProtectionState::Paused)).await);
+        fx.backend.stop("blind", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn stale_evidence_or_exited_guests_are_never_paused() {
+        // Every probe takes longer than two intervals, so its evidence is stale.
+        let fx = fixture_with(
+            "overload-stale",
+            FakeHost {
+                overload_delay: Duration::from_millis(40),
+                ..FakeHost::default()
+            },
+        );
+        fx.backend.start(&config("slow", 66), None).await.unwrap();
+        fx.load("slow", 9000);
+        assert!(wait_for(|| fx.overload_reads("slow") >= 4).await);
+        assert_eq!(fx.protection("slow"), Some(ProtectionState::Warning));
+
+        fx.host.kill_instance("slow");
+        assert!(wait_for(|| lock(&fx.backend.inner.registry).is_empty()).await);
+        fx.host.assert_baseline();
+        let st = fx.host.st();
+        assert_eq!(st.membership_scans, 0);
+        assert!(st.signals.is_empty());
+    }
+
+    #[tokio::test]
+    async fn guests_of_an_earlier_daemon_run_are_not_monitored() {
+        let mut fx = fixture("overload-restart");
+        fx.backend
+            .start(&config("inherited", 67), None)
+            .await
+            .unwrap();
+        fx.restart();
+        fx.load("inherited", 9000);
+        ticks(3).await;
+        let reads = fx.overload_reads("inherited");
+        ticks(6).await;
+        assert_eq!(fx.overload_reads("inherited"), reads);
+        {
+            let mut st = fx.host.st();
+            assert_eq!(st.membership_scans, 0);
+            assert!(st.frozen.is_empty() && st.signals.is_empty());
+            st.mounts.clear();
+            st.cgroups.clear();
+            st.networks.clear();
+        }
+        fx.host.kill_instance("inherited");
+    }
+
+    #[tokio::test]
+    async fn production_detector_tolerates_normal_boot_load() {
+        let fx = fixture_with(
+            "overload-real",
+            FakeHost {
+                real_detector: true,
+                ..FakeHost::default()
+            },
+        );
+        fx.load("boot", 2025);
+        fx.backend.start(&config("boot", 68), None).await.unwrap();
+        for tasks in [2025, 1500] {
+            fx.load("boot", tasks);
+            let reads = fx.overload_reads("boot");
+            assert!(wait_for(|| fx.overload_reads("boot") >= reads + 5).await);
+        }
+        assert!(!matches!(
+            fx.protection("boot"),
+            Some(ProtectionState::Paused | ProtectionState::PauseFailed)
+        ));
+        assert!(fx.host.st().frozen.is_empty());
+        fx.backend.stop("boot", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Guest helpers
+    // -----------------------------------------------------------------------------------------
+
+    fn exec_task(fx: &Fixture, id: &str, args: &[&str]) -> tokio::task::JoinHandle<String> {
+        let backend = Arc::clone(&fx.backend);
+        let id = id.to_string();
+        let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+        tokio::spawn(async move {
+            match backend.exec_in_instance(&id, &args).await {
+                Ok((code, stdout, _)) => format!("{code}:{stdout}"),
+                Err(err) => format!("error: {err:#}"),
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn exec_is_refused_while_paused_or_unclear() {
+        let fx = fixture("exec-paused");
+        fx.backend.start(&config("shell", 70), None).await.unwrap();
+        assert_eq!(exec_task(&fx, "shell", &["hi"]).await.unwrap(), "0:hi\n");
+
+        fx.backend.freeze("shell").await.unwrap();
+        let out = exec_task(&fx, "shell", &["hi"]).await.unwrap();
+        assert!(out.contains("is paused; resume (thaw) it first"), "{out}");
+        fx.backend.thaw("shell").await.unwrap();
+
+        // A freeze that is requested but not yet confirmed counts as paused.
+        fx.host.st().freeze_stuck.insert("shell".into());
+        fx.host.set_frozen("shell", true).unwrap();
+        let out = exec_task(&fx, "shell", &["hi"]).await.unwrap();
+        assert!(out.contains("is paused"), "{out}");
+        fx.host.set_frozen("shell", false).unwrap();
+        fx.host.st().freeze_stuck.clear();
+
+        // An unreadable freezer is never taken as running, nor as resumed.
+        fx.host.st().freezer_unreadable.insert("shell".into());
+        let out = exec_task(&fx, "shell", &["hi"]).await.unwrap();
+        assert!(
+            out.contains("cannot be confirmed. Nothing was started"),
+            "{out}"
+        );
+        let err = err_text(fx.backend.thaw("shell").await.unwrap_err());
+        assert!(err.contains("may still be paused"), "{err}");
+        fx.host.st().freezer_unreadable.clear();
+
+        fx.load("shell", 9000);
+        assert!(wait_for(|| fx.protection("shell") == Some(ProtectionState::Paused)).await);
+        let out = exec_task(&fx, "shell", &["hi"]).await.unwrap();
+        assert!(
+            out.contains("paused automatically because of an overload"),
+            "{out}"
+        );
+        assert_eq!(fx.host.st().helpers, 1, "no helper started while paused");
+        fx.backend.stop("shell", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn automatic_pause_does_not_exhaust_boot_helper_retries() {
+        let fx = fixture_with(
+            "paused-boot",
+            FakeHost {
+                helper_program: Some("/usr/bin/true"),
+                ..FakeHost::default()
+            },
+        );
+        fx.load("boot", 9000);
+        fx.backend.start(&config("boot", 72), None).await.unwrap();
+        assert!(wait_for(|| fx.protection("boot") == Some(ProtectionState::Paused)).await);
+        let inner = &fx.backend.inner;
+        let generation = lock(&inner.registry)["boot"].generation;
+        spawn_input_unblocker(inner, "boot".into(), generation, Duration::from_millis(2));
+        ticks(16).await;
+        assert_eq!(fx.host.st().helpers, 0);
+        fx.load("boot", 1500);
+        fx.backend.thaw("boot").await.unwrap();
+        assert!(wait_for(|| fx.host.st().helpers == 1).await);
+        fx.backend.stop("boot", false).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn exec_launch_is_serialized_but_never_blocks_lifecycle_while_running() {
+        let fx = fixture_with(
+            "exec-lock",
+            FakeHost {
+                helper_program: Some("/usr/bin/sleep"),
+                ..FakeHost::default()
+            },
+        );
+        fx.backend.start(&config("shell", 71), None).await.unwrap();
+
+        // A freeze that completes while exec waits for the lock is seen before launch.
+        let op = fx.backend.inner.lock_op("shell").await;
+        let pending = exec_task(&fx, "shell", &["0"]);
+        ticks(5).await;
+        assert_eq!(
+            fx.host.st().helpers,
+            0,
+            "launch waits for the operation lock"
+        );
+        fx.host.set_frozen("shell", true).unwrap();
+        drop(op);
+        let out = pending.await.unwrap();
+        assert!(out.contains("is paused"), "{out}");
+        assert_eq!(fx.host.st().helpers, 0);
+        fx.host.set_frozen("shell", false).unwrap();
+
+        // The running helper does not hold the lock: pause, resume and stop stay quick.
+        let running = exec_task(&fx, "shell", &["1"]);
+        assert!(wait_for(|| fx.host.st().helpers == 1).await);
+        let since = Instant::now();
+        fx.backend.freeze("shell").await.unwrap();
+        fx.backend.thaw("shell").await.unwrap();
+        assert!(since.elapsed() < Duration::from_millis(500));
+        assert_eq!(running.await.unwrap(), "0:");
+        fx.backend.stop("shell", false).await.unwrap();
+        fx.host.assert_baseline();
+        assert!(lock(&fx.backend.inner.op_locks).is_empty());
+    }
+
+    #[tokio::test]
+    async fn crash_storm_reaches_launcher_status_and_can_resume() {
+        let fx = fixture_with(
+            "storm-integrated",
+            FakeHost {
+                real_detector: true,
+                ..FakeHost::default()
+            },
+        );
+        fx.load("storm", 1750);
+        fx.backend.start(&config("storm", 69), None).await.unwrap();
+        assert!(wait_for(|| fx.overload_reads("storm") >= 2).await);
+
+        // Keep task usage well below the warning threshold. Only new crash
+        // handlers should drive the real detector and freezer in this test.
+        let handlers = |count| {
+            fx.host
+                .st()
+                .overload
+                .get_mut("storm")
+                .unwrap()
+                .crash_handlers = (1..=count).collect();
+        };
+        handlers(6);
+        assert!(wait_for(|| fx.protection("storm") == Some(ProtectionState::Warning)).await);
+        handlers(48);
+        assert!(wait_for(|| fx.protection("storm") == Some(ProtectionState::Paused)).await);
+        let response = ferrodroid_core::DaemonResponse::InstanceList {
+            instances: fx.backend.list_statuses().await.unwrap(),
+        };
+        let json = serde_json::to_value(response).unwrap();
+        let guest = &json["instances"][0];
+        assert_eq!(guest["state"], "frozen");
+        let alert = &guest["metrics"]["protection"];
+        assert_eq!(alert["state"], "paused");
+        assert!(alert["message"].as_str().unwrap().contains("crash_dump32"));
+        assert!(fx.host.st().signals.is_empty());
+
+        let reads = fx.overload_reads("storm");
+        handlers(0);
+        fx.backend.thaw("storm").await.unwrap();
+        assert!(wait_for(|| fx.overload_reads("storm") > reads).await);
+        assert_eq!(
+            fx.protection_status("storm").await,
+            (InstanceState::Running, None)
+        );
+        fx.backend.stop("storm", false).await.unwrap();
         fx.host.assert_baseline();
     }
 
