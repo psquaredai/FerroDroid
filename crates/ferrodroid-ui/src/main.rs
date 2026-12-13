@@ -85,6 +85,7 @@ struct FerroDroidApp {
     compositor: CompositorSettings,
     create_form: CreateFormState,
     capture_form: CaptureFormState,
+    game_update: Option<(bridge::GameUpdate, bool)>,
     editing_instance: Option<InstanceConfig>,
     confirm_delete_instance: Option<String>,
     did_auto_select: bool,
@@ -118,6 +119,7 @@ impl FerroDroidApp {
             compositor: CompositorSettings::default(),
             create_form: CreateFormState::default(),
             capture_form: CaptureFormState::default(),
+            game_update: None,
             editing_instance: None,
             confirm_delete_instance: None,
             dismissed_banner: None,
@@ -218,6 +220,7 @@ impl FerroDroidApp {
         self.render_create_modal(ctx, snap);
         self.render_edit_modal(ctx, snap);
         self.render_capture_modal(ctx, snap);
+        self.render_update_modal(ctx, snap);
         self.render_delete_confirm(ctx, snap);
     }
 }

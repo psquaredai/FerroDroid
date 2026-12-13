@@ -164,6 +164,19 @@ enum TemplateCommand {
         #[arg(long, default_value_t = false)]
         overwrite: bool,
     },
+    /// Publish the patched source and refresh one game's files in all dependent profiles.
+    Update {
+        name: String,
+        /// Original standalone instance, stopped after patching without signing in.
+        #[arg(long)]
+        from: String,
+        /// Android package ID, e.g. com.stove.epic7.google.
+        #[arg(long)]
+        package: String,
+        /// Refuse if the full profile list differs from these IDs (repeat for each ID).
+        #[arg(long = "expect-profile")]
+        profiles: Vec<String>,
+    },
     /// Delete a Game-Template.
     Delete { name: String },
 }
@@ -514,6 +527,18 @@ fn handle_template(action: TemplateCommand, paths: &FerroPaths, socket: &Path) -
             println!(
                 "Create 4 shared-data instances now with:\n  ferrodroid instance create game --template {} --count 4",
                 manifest.name
+            );
+            Ok(())
+        }
+        TemplateCommand::Update {
+            name,
+            from,
+            package,
+            profiles,
+        } => {
+            let count = templates.update_game(socket, &name, &from, &package, &profiles)?;
+            println!(
+                "Updated `{name}` from `{from}` and refreshed {count} profile(s) for `{package}`."
             );
             Ok(())
         }

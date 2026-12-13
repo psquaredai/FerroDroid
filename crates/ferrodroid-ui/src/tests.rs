@@ -625,3 +625,61 @@ fn conflicting_batch_cannot_be_submitted() {
     ui.click(&snap, find(&labels, "Cancel")[0]);
     assert!(!ui.app.create_form.open);
 }
+
+#[test]
+fn game_update_requires_stopped_profiles_and_explicit_confirmation() {
+    let mut ui = Harness::new(vec2(880., 580.));
+    let mut snap = sample();
+    snap.instances.push(InstanceConfig::new(
+        "source",
+        "test",
+        5,
+        DevicePreset::Pixel8Pro,
+    ));
+    snap.templates.push(ferrodroid_images::TemplateManifest {
+        name: "epic7-base".into(),
+        description: String::new(),
+        source_instance: "source".into(),
+        base_image: "test".into(),
+        sanitized_identity: true,
+        data_base: Default::default(),
+    });
+    ui.app.tab = NavTab::Templates;
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Update game…")[0]);
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Launch source")[0]);
+    let UiAction::StartInstances { ids, .. } = ui.rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(ids, ["source"]);
+    let confirm = "The patch is complete and the source is signed out.";
+    ui.click(&snap, find(&labels, "Update 4 profiles")[0]);
+    assert!(ui.rx.try_recv().is_err());
+    ui.click(&snap, find(&labels, confirm)[0]);
+    assert!(ui.app.game_update.as_ref().unwrap().1);
+    snap.live_status
+        .insert("guest-3".into(), running("guest-3"));
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Update 4 profiles")[0]);
+    assert!(ui.rx.try_recv().is_err());
+    assert!(!ui.app.game_update.as_ref().unwrap().1);
+    snap.live_status.clear();
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, confirm)[0]);
+    ui.click(&snap, find(&labels, "Update 4 profiles")[0]);
+    let UiAction::UpdateGame(update) = ui.rx.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(update.name, "epic7-base");
+    assert_eq!(update.package, dialogs::EPIC_SEVEN);
+    assert_eq!(update.source, "source");
+    assert_eq!(
+        update.profiles,
+        ["guest-1", "guest-2", "guest-3", "guest-4"]
+    );
+    assert!(ui.app.game_update.is_none());
+}

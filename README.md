@@ -118,12 +118,27 @@ A template is a read-only copy of a stopped instance’s Android `/data` directo
 3. Choose **Create profiles…** on the template. Check the name prefix and number of guests, then click **Create** or **Create 4 instances** for a batch of four.
 4. In **All instances**, click **Clear**, select the new guests and click **Launch**. Check for `Sync: OFF` in the display title bar before signing in to each guest separately.
 
+### Patch a game once for all profiles
+
+Keep the original standalone instance for updates. **Update game…** replaces the whole shared Android data template from that source. It works with templates captured with identity cleanup. Keep the source signed out of all accounts.
+
+1. Stop the profiles that use the template and back up your FerroDroid data directory.
+2. Open **Templates → Update game… → Launch source**. Install the update in Android, let the game finish downloading its files, then choose **Stop source**.
+3. Check the profile list and Android package ID. For Epic Seven, use `com.stove.epic7.google`. Confirm that the download finished and the source is signed out, then click **Update 4 profiles** for a group of four. Approve the PolicyKit prompt.
+4. Wait for the result before starting any instances. If the template was published but a profile failed, keep the profiles stopped, fix the reported error and repeat step 3.
+
+The update clears cached data for the selected package and removes profile copies of the APK, matching OBB files and Epic Seven resources when the new template has replacements. Private saves and guest-only resources stay in each profile. Games may still download extra files, especially if they store patches alongside saves. [Testing with real Android profiles](ROADMAP.md#1-fix-before-the-alpha) is still on the pre-alpha checklist.
+
 <details>
-<summary>Updating a template and rebasing guests</summary>
+<summary>CLI example and recovery</summary>
 
-Back up the entire data directory and stop all guests that use the template before replacing it. Only a standalone instance can serve as the source. You can’t delete a template while any instance depends on it, even if that instance is stopped.
+After patching and stopping the source, the equivalent command for a default installation is
 
-A rebase refreshes selected packages, matching OBB files and Epic Seven resources when the template has replacements. It leaves guest-only files and general app saves in place. [Testing with real Android profiles](ROADMAP.md#1-fix-before-the-alpha) is still on the pre-alpha checklist.
+```fish
+pkexec "$PWD/target/release/ferrodroid" --data-dir "$HOME/.local/share/ferrodroid" template update epic7-base --from e7-master --package com.stove.epic7.google
+```
+
+The command updates all dependent profiles. To check the exact list before applying, repeat `--expect-profile ID` for every expected profile. You can’t delete a template while any instance depends on it, even if that instance is stopped.
 
 If replacement stops halfway through, FerroDroid checks for a complete previous version the next time it looks up the template or starts a guest. If it finds several possible versions, it stops and leaves them in place. Hidden directories from earlier versions and interrupted updates may contain private data and use extra disk space.
 

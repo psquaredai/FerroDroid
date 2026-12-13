@@ -501,3 +501,135 @@ impl FerroDroidApp {
         }
     }
 }
+
+pub(super) const EPIC_SEVEN: &str = "com.stove.epic7.google";
+
+impl FerroDroidApp {
+    pub(super) fn render_update_modal(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
+        let Some((mut update, mut confirmed)) = self.game_update.take() else {
+            return;
+        };
+        let mut submit = false;
+        let mut cancel = false;
+        let mut control_source = false;
+        let source = &update.source;
+        let profiles = &update.profiles;
+        let idle = snap.busy_message.is_none();
+        let source_stopped = stopped(snap, source);
+        let source_running = snap
+            .live_status
+            .get(source)
+            .is_some_and(|s| s.state == InstanceState::Running && s.recovery.is_none());
+        let Some(tpl) = snap.templates.iter().find(|t| t.name == update.name) else {
+            self.message =
+                Some("Template unavailable. Reopen Templates to review the current list.".into());
+            return;
+        };
+        let matching_source = tpl.source_instance == *source
+            && tpl.sanitized_identity
+            && snap.instances.iter().any(|i| {
+                i.id == *source && i.data_template.is_none() && i.image_name == tpl.base_image
+            });
+        let current: Vec<_> = snap
+            .instances
+            .iter()
+            .filter(|i| i.data_template.as_ref() == Some(&tpl.name))
+            .map(|i| &i.id)
+            .collect();
+        let changed = !current.into_iter().eq(profiles.iter());
+        let active = profiles.iter().filter(|id| !stopped(snap, id)).count();
+        let close = dialog(ctx, "update_game", "Update shared game", 480., |ui| {
+            let group = format!(
+                "{}   ·   {} profiles   ·   {}",
+                update.name,
+                profiles.len(),
+                profiles.join(", ")
+            );
+            ui.add(egui::Label::new(RichText::new(&group).color(TEXT_SECONDARY)).truncate())
+                .on_hover_text(&group);
+            ui.add_space(6.);
+            ui.label(RichText::new("1    Download the patch once").font(bold(17.)));
+            ui.label(
+                "Use the original source without signing in. Stop it when the download finishes.",
+            );
+            ui.horizontal(|ui| {
+                let button = if source_running {
+                    "Stop source"
+                } else {
+                    "Launch source"
+                };
+                control_source = ui
+                    .add_enabled(
+                        idle && matching_source
+                            && snap.status_available
+                            && (source_running || (snap.can_start(source) && active == 0)),
+                        secondary_action(button),
+                    )
+                    .clicked();
+                ui.add(egui::Label::new(RichText::new(source).color(TEXT_SECONDARY)).truncate());
+            });
+            ui.add_space(6.);
+            ui.label(RichText::new("2    Apply to all profiles").font(bold(17.)));
+            ui.label("Back up your data first. This replaces the whole shared template. Some games may download extra files.");
+            field(ui, "Game package", |ui| {
+                input(ui, &mut update.package, "com.example.game");
+            });
+            let package = update.package.trim();
+            let issue = if !matching_source || changed {
+                Some(
+                    "Source or profiles changed. Check the original source and reopen this dialog."
+                        .to_owned(),
+                )
+            } else if snap.daemon_online && !snap.status_available {
+                Some("Waiting for the engine to confirm the instance states.".to_owned())
+            } else if active > 0 {
+                Some(format!(
+                    "Stop {active} active profile(s) in All instances first."
+                ))
+            } else if !source_stopped {
+                Some("Stop the source after patching to continue.".to_owned())
+            } else if ferrodroid_images::template_store::validate_package_name(package).is_err() {
+                Some("Enter the Android package ID of the installed game.".to_owned())
+            } else {
+                None
+            };
+            if let Some(reason) = &issue {
+                confirmed = false;
+                ui.colored_label(STATUS_ECO, reason);
+            } else if package == EPIC_SEVEN {
+                ui.colored_label(
+                    TEXT_SECONDARY,
+                    "Epic Seven   ·   APK, OBB and downloaded game resources",
+                );
+            } else {
+                ui.colored_label(
+                    TEXT_SECONDARY,
+                    "APK and matching OBB files. Custom game data stays local.",
+                );
+            }
+            ui.add_enabled(
+                issue.is_none() && idle,
+                egui::Checkbox::new(
+                    &mut confirmed,
+                    "The patch is complete and the source is signed out.",
+                ),
+            );
+            submit = actions(
+                ui,
+                &format!("Update {} profiles", profiles.len()),
+                issue.is_none() && confirmed && idle,
+                &mut cancel,
+            );
+        });
+        if submit {
+            update.package = update.package.trim().to_owned();
+            self.dispatch(UiAction::UpdateGame(update));
+        } else if !close && !cancel {
+            if control_source {
+                confirmed = false;
+                self.control(snap, source);
+            }
+            self.game_update = Some((update, confirmed));
+        }
+    }
+}

@@ -712,6 +712,34 @@ impl FerroDroidApp {
                                 ..Default::default()
                             };
                         }
+                        if ui
+                            .add_enabled(
+                                !deps.is_empty()
+                                    && tpl.sanitized_identity
+                                    && snap.busy_message.is_none(),
+                                secondary_action("Update game…"),
+                            )
+                            .on_disabled_hover_text(
+                                "Requires profiles made from a template with identity cleanup.",
+                            )
+                            .clicked()
+                        {
+                            self.game_update = Some((
+                                bridge::GameUpdate {
+                                    name: tpl.name.clone(),
+                                    source: source.clone(),
+                                    profiles: deps.iter().map(|id| id.to_string()).collect(),
+                                    package: if tpl.name.starts_with("epic7")
+                                        || tpl.description.to_lowercase().contains("epic seven")
+                                    {
+                                        dialogs::EPIC_SEVEN.into()
+                                    } else {
+                                        String::new()
+                                    },
+                                },
+                                false,
+                            ));
+                        }
                         let can_delete = deps.is_empty() && snap.busy_message.is_none();
                         let button = secondary_action("Delete template…");
                         if ui

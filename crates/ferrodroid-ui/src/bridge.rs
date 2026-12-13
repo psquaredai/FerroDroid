@@ -62,6 +62,14 @@ pub struct CreateBatchParams {
 }
 
 #[derive(Debug, Clone)]
+pub struct GameUpdate {
+    pub name: String,
+    pub source: String,
+    pub package: String,
+    pub profiles: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
 #[allow(dead_code, clippy::large_enum_variant)]
 pub enum UiAction {
     Refresh,
@@ -87,6 +95,7 @@ pub enum UiAction {
         description: String,
         overwrite: bool,
     },
+    UpdateGame(GameUpdate),
     DeleteTemplate(String),
     DownloadBaseImage(ImageChannel),
     InstallArm64(String),
@@ -230,6 +239,7 @@ impl BackendBridge {
                             action,
                             UiAction::Refresh
                                 | UiAction::CaptureTemplate { .. }
+                                | UiAction::UpdateGame(_)
                                 | UiAction::SaveInstanceConfig(_)
                         );
                         handle_action(action, &worker_paths, &socket_name, &worker_state, &ctx);
@@ -617,6 +627,44 @@ fn handle_action(
             }
             set_busy(state, None, ctx);
         }
+        UiAction::UpdateGame(update) => {
+            let count = update.profiles.len();
+            set_busy(
+                state,
+                Some(format!("Updating {} and {count} profiles…", update.name)),
+                ctx,
+            );
+            let result = InstanceStore::new(paths.clone())
+                .load(&update.source)
+                .and_then(|src| {
+                    guard::guard_capture(paths, &paths.daemon_socket(), &src, &update.name, true)?;
+                    let mut cmd = template_command(paths);
+                    cmd.args([
+                        "update",
+                        &update.name,
+                        "--from",
+                        &update.source,
+                        "--package",
+                        &update.package,
+                    ]);
+                    for id in &update.profiles {
+                        cmd.args(["--expect-profile", id]);
+                    }
+                    run_template_command(cmd)
+                });
+            match result {
+                Ok(()) => set_banner(
+                    state,
+                    false,
+                    format!(
+                        "Updated {} from {} for {count} profile(s).",
+                        update.name, update.source
+                    ),
+                ),
+                Err(err) => set_banner(state, true, format!("Game update failed: {err:#}")),
+            }
+            set_busy(state, None, ctx);
+        }
         UiAction::DeleteTemplate(name) => {
             if let Err(err) = guard::guard_template_delete(paths, &name) {
                 set_banner(state, true, err.to_string());
@@ -966,13 +1014,7 @@ fn spawn_daemon_pkexec(paths: &FerroPaths) -> Result<()> {
     Ok(())
 }
 
-fn run_template_capture_pkexec(
-    paths: &FerroPaths,
-    name: &str,
-    source_instance: &str,
-    description: &str,
-    overwrite: bool,
-) -> Result<String> {
+fn template_command(paths: &FerroPaths) -> Command {
     let cli_bin = find_sibling_binary("ferrodroid");
     let mut cmd = Command::new("pkexec");
     cmd.arg(&cli_bin)
@@ -981,30 +1023,46 @@ fn run_template_capture_pkexec(
         // pkexec clears the environment; keep the daemon socket the UI checked against.
         .arg("--runtime-dir")
         .arg(&paths.runtime_dir)
-        .args([
-            "template",
-            "capture",
-            name,
-            "--from",
-            source_instance,
-            "--description",
-            description,
-        ]);
-    if overwrite {
-        cmd.arg("--overwrite");
-    }
+        .arg("template");
+    cmd
+}
 
+fn run_template_command(mut cmd: Command) -> Result<()> {
     let out = cmd
         .output()
-        .context("failed to run pkexec template capture")?;
+        .context("failed to run pkexec template operation")?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        warn!(%stderr, status = ?out.status, "template capture failed");
+        warn!(%stderr, status = ?out.status, "template operation failed");
         return Err(anyhow!(
             "{}",
             pkexec_failure_message(out.status.code(), &stderr)
         ));
     }
+    Ok(())
+}
+
+fn run_template_capture_pkexec(
+    paths: &FerroPaths,
+    name: &str,
+    source_instance: &str,
+    description: &str,
+    overwrite: bool,
+) -> Result<String> {
+    let mut cmd = template_command(paths);
+    cmd.args([
+        "capture",
+        name,
+        "--from",
+        source_instance,
+        "--description",
+        description,
+    ]);
+    if overwrite {
+        cmd.arg("--overwrite");
+    }
+
+    run_template_command(cmd)?;
     Ok(format!(
         "Captured shared Game-Template `{name}` from `{source_instance}`!"
     ))
@@ -1015,11 +1073,11 @@ fn run_template_capture_pkexec(
 fn pkexec_failure_message(code: Option<i32>, stderr: &str) -> String {
     let stderr = stderr.trim();
     match (code, stderr.is_empty()) {
-        (Some(126), true) => "authorization was dismissed or denied; nothing was captured".into(),
-        (Some(127), true) => "pkexec could not run the ferrodroid CLI; nothing was captured".into(),
+        (Some(126), true) => "authorization was dismissed or denied; nothing was changed".into(),
+        (Some(127), true) => "pkexec could not run the ferrodroid CLI; nothing was changed".into(),
         (_, false) => stderr.to_string(),
-        (Some(code), true) => format!("the capture exited with status {code} without output"),
-        (None, true) => "the capture was terminated by a signal".into(),
+        (Some(code), true) => format!("the operation exited with status {code} without output"),
+        (None, true) => "the operation was terminated by a signal".into(),
     }
 }
 

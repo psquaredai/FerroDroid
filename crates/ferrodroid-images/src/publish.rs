@@ -41,8 +41,9 @@ const DISCARD: &str = "discard";
 /// exclusive access during the final mount check and exchange, never during a download.
 pub fn lock_guest_layers(paths: &ferrodroid_core::FerroPaths) -> Result<fs::File> {
     let lock = fs::File::open(&paths.data_root)?;
-    lock.try_lock_shared()
-        .context("an image or translation layer is being published, retry starting the guest")?;
+    lock.try_lock_shared().context(
+        "an image, template or translation layer is being updated, retry starting the guest",
+    )?;
     Ok(lock)
 }
 

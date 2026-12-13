@@ -323,26 +323,6 @@ impl TemplateStore {
             }
         };
 
-        let staging = StagingDir::create(&self.paths.templates_dir(), &tpl_id)?;
-        let staged_data_base = self.relocate(
-            &tpl_id,
-            &self.paths.template_data_base(&tpl_id),
-            staging.path(),
-        )?;
-        fs::create_dir_all(&staged_data_base)
-            .with_context(|| format!("failed to create {}", staged_data_base.display()))?;
-        copy_tree_reflink(&src_data, &staged_data_base).with_context(|| {
-            format!("capturing template `{tpl_id}` failed; nothing was published")
-        })?;
-
-        if sanitize_identity {
-            sanitize_template_identity(&staged_data_base).with_context(|| {
-                format!(
-                    "identity sanitization of template `{tpl_id}` failed; nothing was published"
-                )
-            })?;
-        }
-
         let manifest = TemplateManifest {
             name: tpl_id.clone(),
             description: description.to_string(),
@@ -351,21 +331,7 @@ impl TemplateStore {
             sanitized_identity: sanitize_identity,
             data_base: self.paths.template_data_base(&tpl_id),
         };
-        let raw = toml::to_string_pretty(&manifest)?;
-        let staged_manifest = self.relocate(
-            &tpl_id,
-            &self.paths.template_manifest_path(&tpl_id),
-            staging.path(),
-        )?;
-        write_file_atomic(&staged_manifest, raw.as_bytes())?;
-        sync_filesystem(staging.path()).with_context(|| {
-            format!("capturing template `{tpl_id}` failed; nothing was published")
-        })?;
-        if crashpoint("capture-staged") {
-            std::mem::forget(staging);
-            bail!("injected crash after staging template `{tpl_id}`");
-        }
-
+        let staging = self.stage_capture(&manifest)?;
         let _lock = self.lock()?;
         if replace_existing {
             match tpl_dir.symlink_metadata() {
@@ -386,6 +352,47 @@ impl TemplateStore {
             sync_dir(&self.paths.templates_dir());
         }
         Ok(manifest)
+    }
+
+    fn stage_capture(&self, manifest: &TemplateManifest) -> Result<StagingDir> {
+        let tpl_id = &manifest.name;
+        let src_data = self.paths.instance_data_dir(&manifest.source_instance);
+        let staging = StagingDir::create(&self.paths.templates_dir(), tpl_id)?;
+        let staged_data_base = self.relocate(
+            tpl_id,
+            &self.paths.template_data_base(tpl_id),
+            staging.path(),
+        )?;
+        fs::create_dir_all(&staged_data_base)
+            .with_context(|| format!("failed to create {}", staged_data_base.display()))?;
+        copy_tree_reflink(&src_data, &staged_data_base).with_context(|| {
+            format!("capturing template `{tpl_id}` failed; nothing was published")
+        })?;
+
+        if manifest.sanitized_identity {
+            sanitize_template_identity(&staged_data_base).with_context(|| {
+                format!(
+                    "identity sanitization of template `{tpl_id}` failed; nothing was published"
+                )
+            })?;
+        }
+
+        let raw = toml::to_string_pretty(manifest)?;
+        let staged_manifest = self.relocate(
+            tpl_id,
+            &self.paths.template_manifest_path(tpl_id),
+            staging.path(),
+        )?;
+        write_file_atomic(&staged_manifest, raw.as_bytes())?;
+        sync_filesystem(staging.path()).with_context(|| {
+            format!("capturing template `{tpl_id}` failed; nothing was published")
+        })?;
+        if crashpoint("capture-staged") {
+            std::mem::forget(staging);
+            bail!("injected crash after staging template `{tpl_id}`");
+        }
+
+        Ok(staging)
     }
 
     /// Restores template `name` if an update was interrupted after the previous version was
@@ -704,67 +711,180 @@ impl TemplateStore {
             ),
         }
 
-        let rebase = |lower: &Path| -> Result<RebaseSummary> {
-            let mut summary = RebaseSummary::default();
-            let instance_dir = self.paths.instance_dir(instance_id);
-            purge_rebase_trash(&instance_dir, &mut summary);
-            let mut trash = Trash::new(instance_dir);
-            let result = (|| -> Result<()> {
-                for pkg in &packages {
-                    // 1. Heavy external OBB and downloaded asset files that the template
-                    //    replaces. Epic Seven keeps config.db (or an OverlayFS mask hiding the
-                    //    template copy) beside gameres; other games may keep saves in
-                    //    `files`, so only Epic Seven's resource directory is refreshed.
-                    let mut replaced = vec![PathBuf::from("media/0/Android/obb").join(pkg)];
-                    if pkg == "com.stove.epic7.google" {
-                        replaced.push(
-                            PathBuf::from("media/0/Android/data")
-                                .join(pkg)
-                                .join("files/gameres"),
-                        );
-                    }
-                    for rel in replaced {
-                        prune_replaced(&upper, lower, &rel, &mut trash, &mut summary)?;
-                    }
-
-                    // 2. Caches are regenerated by Android and never hold sign-ins.
-                    let caches = [
-                        PathBuf::from("media/0/Android/data")
-                            .join(pkg)
-                            .join("cache"),
-                        PathBuf::from("data").join(pkg).join("cache"),
-                        PathBuf::from("data").join(pkg).join("code_cache"),
-                        PathBuf::from("user/0").join(pkg).join("cache"),
-                        PathBuf::from("user/0").join(pkg).join("code_cache"),
-                    ];
-                    for rel in caches {
-                        remove_contained(&upper, &rel, &mut trash, &mut summary)?;
-                    }
-
-                    // 3. Shadowed APK/ART directories in `/data/app/~~<rand>/<pkg>-<rand>/`
-                    //    or `/data/app/<pkg>-...`, only if the template ships the package.
-                    let app_dir = upper.join("app");
-                    if app_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
-                        && template_has_app(lower, pkg)?
-                    {
-                        for path in matching_app_dirs(&app_dir, pkg, true)? {
-                            let bytes = dir_size(&path);
-                            trash.discard(&path)?;
-                            summary.reclaimed_bytes += bytes;
-                            summary.removed_paths.push(path);
-                        }
-                    }
-                }
-                Ok(())
-            })();
-            trash.finish();
-            result.map(|()| summary)
-        };
-        self.with_data_base(template, rebase)
-            .with_context(|| format!("rebasing `{instance_id}` onto template `{template}` failed"))
+        self.with_data_base(template, |lower| {
+            self.rebase_files(instance_id, &upper, lower, &packages)
+        })
+        .with_context(|| format!("rebasing `{instance_id}` onto template `{template}` failed"))
     }
 
-    /// Rejects capture sources that do not exist or are derived from a template.
+    /// The caller holds the template lock and has validated the upper and package names.
+    fn rebase_files(
+        &self,
+        instance_id: &str,
+        upper: &Path,
+        lower: &Path,
+        packages: &[String],
+    ) -> Result<RebaseSummary> {
+        let mut summary = RebaseSummary::default();
+        let instance_dir = self.paths.instance_dir(instance_id);
+        purge_rebase_trash(&instance_dir, &mut summary);
+        let mut trash = Trash::new(instance_dir);
+        let result = (|| -> Result<()> {
+            for pkg in packages {
+                // 1. Heavy external OBB and downloaded asset files that the template
+                //    replaces. Epic Seven keeps config.db (or an OverlayFS mask hiding the
+                //    template copy) beside gameres; other games may keep saves in
+                //    `files`, so only Epic Seven's resource directory is refreshed.
+                let mut replaced = vec![PathBuf::from("media/0/Android/obb").join(pkg)];
+                if pkg == "com.stove.epic7.google" {
+                    replaced.push(
+                        PathBuf::from("media/0/Android/data")
+                            .join(pkg)
+                            .join("files/gameres"),
+                    );
+                }
+                for rel in replaced {
+                    prune_replaced(upper, lower, &rel, &mut trash, &mut summary)?;
+                }
+
+                // 2. Caches are regenerated by Android and never hold sign-ins.
+                let caches = [
+                    PathBuf::from("media/0/Android/data")
+                        .join(pkg)
+                        .join("cache"),
+                    PathBuf::from("data").join(pkg).join("cache"),
+                    PathBuf::from("data").join(pkg).join("code_cache"),
+                    PathBuf::from("user/0").join(pkg).join("cache"),
+                    PathBuf::from("user/0").join(pkg).join("code_cache"),
+                ];
+                for rel in caches {
+                    remove_contained(upper, &rel, &mut trash, &mut summary)?;
+                }
+
+                // 3. Shadowed APK/ART directories in `/data/app/~~<rand>/<pkg>-<rand>/`
+                //    or `/data/app/<pkg>-...`, only if the template ships the package.
+                let app_dir = upper.join("app");
+                if app_dir.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    && template_has_app(lower, pkg)?
+                {
+                    for path in matching_app_dirs(&app_dir, pkg, true)? {
+                        let bytes = dir_size(&path);
+                        trash.discard(&path)?;
+                        summary.reclaimed_bytes += bytes;
+                        summary.removed_paths.push(path);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        trash.finish();
+        result.map(|()| summary)
+    }
+
+    /// Refresh the original sanitized template and every dependent profile in one pass.
+    /// An optional explicit profile list pins the set shown in the launcher's confirmation.
+    pub fn update_game(
+        &self,
+        socket: &Path,
+        name: &str,
+        source: &str,
+        package: &str,
+        expected_profiles: &[String],
+    ) -> Result<usize> {
+        use ferrodroid_core::guard;
+        validate_id(name)?;
+        validate_id(source)?;
+        validate_package_name(package)?;
+        // Standalone boots do not take the template lock. Hold the daemon's guest
+        // layer lock exclusively so the source cannot boot during the copy.
+        let layers = fs::File::open(&self.paths.data_root)?;
+        layers.try_lock().context(
+            "A guest is starting or an update is already in progress. Try again shortly.",
+        )?;
+        let _instances = lock_dir(&self.paths.instances_dir())?;
+        let _templates = self.lock()?;
+        self.recover_locked(name)?;
+        let mut manifest = self.validated_layout(name)?;
+        if manifest.source_instance != source || !manifest.sanitized_identity {
+            bail!("Use the original standalone source of an identity-cleaned template.");
+        }
+        let instances = InstanceStore::new(self.paths.clone());
+        let check_directory = |id: &str| -> Result<()> {
+            validate_id(id)?;
+            if !self.paths.instance_dir(id).symlink_metadata()?.is_dir() {
+                bail!("Invalid instance directory for `{id}`.");
+            }
+            Ok(())
+        };
+        check_directory(source)?;
+        let src = instances.load(source)?;
+        if src.image_name != manifest.base_image || src.data_template.is_some() {
+            bail!("Source `{source}` must be standalone and use the original Android image.");
+        }
+        let profiles = guard::template_dependents(&self.paths, name)?;
+        if profiles.is_empty() {
+            bail!("No profiles use `{name}`.");
+        }
+        if !expected_profiles.is_empty() {
+            let mut expected = expected_profiles.to_vec();
+            expected.sort();
+            if profiles != expected {
+                bail!("Profiles changed. Review the current list and try again.");
+            }
+        }
+        for id in &profiles {
+            check_directory(id)?;
+            let cfg = instances.load(id)?;
+            if cfg.data_template.as_deref() != Some(name)
+                || cfg.image_name != manifest.base_image
+                || !self
+                    .paths
+                    .instance_data_upper(id)
+                    .symlink_metadata()?
+                    .is_dir()
+            {
+                bail!("Profile `{id}` has incompatible storage or Android image.");
+            }
+        }
+        let check_stopped = || guard::guard_capture(&self.paths, socket, &src, name, true);
+        check_stopped()?;
+        // Never trust an absolute path read from a manifest.
+        manifest.data_base = self.paths.template_data_base(name);
+        if !template_has_app(&manifest.data_base, package)? {
+            bail!("Package `{package}` is missing from the original template.");
+        }
+        let staging = self.stage_capture(&manifest)?;
+        let staged = self.relocate(name, &manifest.data_base, staging.path())?;
+        if !template_has_app(&staged, package)? {
+            bail!("Package `{package}` is missing from `{source}`. Nothing was published.");
+        }
+        if package == "com.stove.epic7.google" {
+            let assets = Path::new("media/0/Android/data/com.stove.epic7.google/files/gameres");
+            if !contained_meta(&staged, assets)?.is_some_and(|m| m.is_dir())
+                || fs::read_dir(staged.join(assets))?
+                    .next()
+                    .transpose()?
+                    .is_none()
+            {
+                bail!("Epic Seven resources are missing. Finish downloading in `{source}` first.");
+            }
+        }
+        // The copy can take minutes. Recheck before publication. The template lock also
+        // prevents a dependent guest mounting the base between publication and rebase.
+        check_stopped()?;
+        let backup =
+            self.paths
+                .templates_dir()
+                .join(format!("{}{}", backup_prefix(name), unique_suffix()));
+        replace_dir(staging, &self.paths.template_dir(name), &backup)?;
+        let packages = [package.to_owned()];
+        for (index, id) in profiles.iter().enumerate() {
+            self.rebase_files(id, &self.paths.instance_data_upper(id), &manifest.data_base, &packages)
+                .with_context(|| format!("Template updated, {index}/{} profiles finished. Failed at `{id}`. Keep profiles stopped and retry after fixing the error.", profiles.len()))?;
+        }
+        Ok(profiles.len())
+    }
+
     fn ensure_standalone_source(&self, source_instance_id: &str) -> Result<()> {
         let cfg = InstanceStore::new(self.paths.clone())
             .load(source_instance_id)
@@ -871,7 +991,7 @@ fn validate_package_names(package_names: &[String]) -> Result<Vec<String>> {
 
 /// Accepts Java-style Android package names: dot-separated segments, each starting with an
 /// ASCII letter followed by ASCII letters, digits or `_`.
-fn validate_package_name(pkg: &str) -> Result<()> {
+pub fn validate_package_name(pkg: &str) -> Result<()> {
     if pkg.len() > MAX_PACKAGE_LEN {
         bail!("package name `{pkg}` is longer than {MAX_PACKAGE_LEN} characters");
     }
@@ -1913,6 +2033,103 @@ mod tests {
                 "{guest} lost {rel}"
             );
         }
+    }
+
+    #[test]
+    fn update_game_refreshes_all_profiles_and_preserves_private_data() {
+        let fx = Fixture::new("tpl-update-game");
+        let store = TemplateStore::new(fx.paths.clone());
+        let src = master(&fx, "master", "v1");
+        let apk = "app/~~h/com.stove.epic7.google-A/base.apk";
+        put(&src, apk, "apk-v1");
+        put(&src, CHUNK, "v1");
+        store
+            .capture_from_instance(
+                "epic7-base",
+                "master",
+                "lineage-20",
+                "keep this",
+                true,
+                false,
+            )
+            .unwrap();
+        let profiles = ["g1", "g2", "g3", "g4"].map(String::from);
+        for id in &profiles {
+            let upper = guest(&fx, id, "epic7-base");
+            sign_in(&upper, id);
+            put(&upper, CHUNK, "stale");
+            put(&upper, apk, "old-apk");
+            put(&upper, OBB, "old-obb");
+        }
+        let other = guest(&fx, "other", "other-base");
+        put(&other, CHUNK, "unrelated");
+        put(&src, apk, "apk-v2");
+        put(&src, CHUNK, "v2");
+        put(&src, OBB, "obb-v2");
+        put(&src, AUTH, "source");
+        let update = |ids: &[String]| {
+            store.update_game(&fx.paths.daemon_socket(), "epic7-base", "master", PKG, ids)
+        };
+        assert!(update(&profiles[..3]).is_err());
+        assert_eq!(update(&profiles).unwrap(), 4);
+        for id in &profiles {
+            assert_signed_in(&fx, id);
+            assert_eq!(merged(&fx, id, CHUNK).as_deref(), Some("v2"));
+            assert_eq!(merged(&fx, id, apk).as_deref(), Some("apk-v2"));
+            assert_eq!(merged(&fx, id, OBB).as_deref(), Some("obb-v2"));
+        }
+        assert_eq!(fs::read_to_string(other.join(CHUNK)).unwrap(), "unrelated");
+        let updated = store.get("epic7-base").unwrap();
+        assert_eq!(updated.description, "keep this");
+        assert!(!updated.data_base.join(AUTH).exists());
+    }
+
+    #[test]
+    fn update_game_refuses_incomplete_sources_and_retries_interrupted_refresh() {
+        let fx = Fixture::new("tpl-update-checks");
+        let store = TemplateStore::new(fx.paths.clone());
+        let src = master(&fx, "master", "v1");
+        let apk = "app/com.stove.epic7.google-A/base.apk";
+        put(&src, apk, "v1");
+        put(&src, CHUNK, "v1");
+        let old = store
+            .capture_from_instance("epic7-base", "master", "lineage-20", "", true, false)
+            .unwrap();
+        let upper = guest(&fx, "g1", "epic7-base");
+        sign_in(&upper, "g1");
+        put(&upper, CHUNK, "stale");
+        let before = snapshot(&upper);
+        let update =
+            |pkg| store.update_game(&fx.paths.daemon_socket(), "epic7-base", "master", pkg, &[]);
+        put(&src, CHUNK, "v2");
+        assert!(update("../bad").is_err());
+        {
+            let _boot = crate::lock_guest_layers(&fx.paths).unwrap();
+            assert!(
+                update(PKG)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("guest is starting")
+            );
+        }
+        assert!(update("com.example.absent").is_err());
+        fs::remove_file(src.join(apk)).unwrap();
+        assert!(update(PKG).is_err());
+        put(&src, apk, "v2");
+        fs::remove_file(src.join(CHUNK)).unwrap();
+        assert!(update(PKG).is_err());
+        assert_eq!(fs::read_to_string(old.data_base.join(CHUNK)).unwrap(), "v1");
+        assert_eq!(snapshot(&upper), before);
+        put(&src, CHUNK, "v2");
+        {
+            let _armed = arm_crash("rebase-moved");
+            let err = update(PKG).unwrap_err();
+            assert!(err.to_string().contains("0/1"), "{err:#}");
+        }
+        assert_signed_in(&fx, "g1");
+        assert_eq!(update(PKG).unwrap(), 1);
+        assert_signed_in(&fx, "g1");
+        assert_eq!(merged(&fx, "g1", CHUNK).as_deref(), Some("v2"));
     }
 
     fn crash_capture(store: &TemplateStore, point: &str) -> String {
