@@ -14,7 +14,7 @@ impl FerroDroidApp {
         });
     }
 
-    fn persist(&mut self) {
+    pub(super) fn persist(&mut self) {
         if self.groups_read_only {
             self.message = Some(
                 "Groups are read-only. Check launcher-groups.toml and restart FerroDroid.".into(),
@@ -104,27 +104,32 @@ impl FerroDroidApp {
             return;
         };
         let mut close = false;
-        let modal = egui::Modal::new("group_editor".into())
-            .frame(egui::Frame::window(&ctx.style()).inner_margin(20))
-            .show(ctx, |ui| {
-                ui.set_width(410.);
-                ui.label(
-                    RichText::new(if form.original.is_some() {
-                        "Edit group"
-                    } else {
-                        "Save group"
-                    })
-                    .font(bold(22.)),
-                );
+        let closed = dialog(
+            ctx,
+            "group_editor",
+            if form.original.is_some() {
+                "Edit group"
+            } else {
+                "Save group"
+            },
+            450.,
+            |ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut form.name)
                         .hint_text("Group name")
+                        .margin(egui::Margin::symmetric(8, 6))
                         .desired_width(f32::INFINITY)
                         .char_limit(48),
                 );
-                ui.label("Choose the guests to include. This only changes group membership.");
+                ui.colored_label(
+                    TEXT_SECONDARY,
+                    format!(
+                        "{} selected   ·   Each profile keeps its own data.",
+                        form.members.len()
+                    ),
+                );
                 egui::ScrollArea::vertical()
-                    .max_height((ctx.screen_rect().height() - 320.).clamp(100., 310.))
+                    .max_height((ctx.screen_rect().height() - 355.).clamp(100., 310.))
                     .show(ui, |ui| {
                         let mut options: Vec<_> = snap
                             .instances
@@ -156,13 +161,17 @@ impl FerroDroidApp {
                         }
                     });
                 if let Some(error) = &form.error {
-                    ui.colored_label(STATUS_DANGER, error);
+                    ui.add(egui::Label::new(RichText::new(error).color(STATUS_DANGER)).truncate())
+                        .on_hover_text(error);
                 }
                 if form.confirm_remove {
                     ui.label("Remove this group? All instance data will be kept.");
                 }
                 ui.horizontal(|ui| {
-                    if ui.add(primary_cta("Save group")).clicked() {
+                    if ui
+                        .add_enabled(!form.confirm_remove, primary_cta("Save group"))
+                        .clicked()
+                    {
                         let mut next = self.groups.clone();
                         match next
                             .edit(form.original.as_deref(), &form.name, form.members.clone())
@@ -175,7 +184,7 @@ impl FerroDroidApp {
                             Err(err) => form.error = Some(format!("{err:#}")),
                         }
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.add(secondary_action("Cancel")).clicked() {
                         close = true;
                     }
                     if let Some(original) = &form.original
@@ -202,8 +211,9 @@ impl FerroDroidApp {
                         }
                     }
                 });
-            });
-        if !close && !modal.should_close() {
+            },
+        );
+        if !close && !closed {
             self.editor = Some(form);
         }
     }
@@ -280,6 +290,9 @@ impl FerroDroidApp {
                     if ui.button("Settings").clicked() {
                         self.editing_instance = Some(inst.clone());
                     }
+                    if inst.data_template.is_none() && ui.button("Capture template…").clicked() {
+                        self.capture_from(snap, Some(id));
+                    }
                     if ui.add(danger_action("Delete instance…")).clicked() {
                         self.confirm_delete_instance = Some(id.clone());
                     }
@@ -315,59 +328,37 @@ impl FerroDroidApp {
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(30, 24))
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                let ready = snap.busy_message.is_none();
+                ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!("Instances  ·  {}", snap.instances.len()))
-                            .font(bold(24.)),
+                            .font(bold(26.)),
                     );
-                    ui.add_space(12.);
-                    if !snap.instances.is_empty()
-                        && ui.add(secondary_action("Save group")).clicked()
-                    {
-                        self.edit_group(false);
-                    }
-                    if !snap.compositor_online
-                        && ui
-                            .add_enabled(
-                                snap.busy_message.is_none(),
-                                secondary_action("Open display"),
-                            )
-                            .clicked()
-                    {
-                        self.dispatch(UiAction::OpenCompositor(self.compositor.clone()));
-                    }
-                    if snap.has_managed_instances()
-                        && ui
-                            .add_enabled(
-                                snap.busy_message.is_none(),
-                                danger_action(
-                                    if snap.live_status.values().any(|s| s.recovery.is_some()) {
-                                        "Stop managed guests"
-                                    } else {
-                                        "Stop all"
-                                    },
-                                ),
-                            )
-                            .clicked()
-                    {
-                        self.dispatch(UiAction::StopAllRunning);
-                    }
-                    let picked = Selection::new(snap, &self.groups.selected);
-                    if matches!(
-                        picked.action,
-                        NextAction::Launch(_) | NextAction::StartEngine | NextAction::Retry
-                    ) {
-                        let (r, _) = ui.allocate_exact_size(vec2(158., 38.), Sense::hover());
-                        self.action_button(
-                            ui,
-                            r,
-                            0.72,
-                            &picked.action,
-                            snap.busy_message.is_none(),
-                        );
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let picked = Selection::new(snap, &self.groups.selected);
+                        if matches!(
+                            picked.action,
+                            NextAction::Launch(_) | NextAction::StartEngine | NextAction::Retry
+                        ) {
+                            let (r, _) = ui.allocate_exact_size(vec2(148., 38.), Sense::hover());
+                            self.action_button(ui, r, 0.79, &picked.action, ready);
+                        }
+                        if ui.add(secondary_action("+ New instance")).clicked() {
+                            self.create_form = CreateFormState {
+                                open: true,
+                                ..Default::default()
+                            };
+                        }
+                        if !snap.compositor_online
+                            && ui
+                                .add_enabled(ready, secondary_action("Open display"))
+                                .clicked()
+                        {
+                            self.dispatch(UiAction::OpenCompositor(self.compositor.clone()));
+                        }
+                    });
                 });
-                ui.add_space(10.);
+                ui.add_space(6.);
                 // Recovery records can outlive the local instance configuration.
                 for guest in snap.live_status.values() {
                     if let Some(reason) = &guest.recovery
@@ -381,19 +372,28 @@ impl FerroDroidApp {
                     return;
                 }
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Select all").clicked() {
+                    if ui.add(secondary_action("Select all")).clicked() {
                         self.groups
                             .quick_select(&snap.instances, snap.instances.len());
                         self.persist();
                     }
-                    if ui.button("Clear").clicked() {
+                    if ui.add(secondary_action("Clear")).clicked() {
                         self.groups.active = None;
                         self.groups.selected.clear();
                         self.groups.quick.clear();
                         self.persist();
                     }
-                    if ui.button("Review on Home").clicked() {
+                    if ui.add(secondary_action("Review selection")).clicked() {
                         self.tab = NavTab::Home;
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.groups.selected.is_empty(),
+                            secondary_action("Save group"),
+                        )
+                        .clicked()
+                    {
+                        self.edit_group(false);
                     }
                     ui.label(
                         RichText::new(format!(
@@ -405,17 +405,29 @@ impl FerroDroidApp {
                         ))
                         .color(TEXT_SECONDARY),
                     );
+                    if snap.has_managed_instances() {
+                        let label = if snap.live_status.values().any(|s| s.recovery.is_some()) {
+                            "Stop managed guests"
+                        } else {
+                            "Stop all"
+                        };
+                        if ui.add_enabled(ready, danger_action(label)).clicked() {
+                            self.dispatch(UiAction::StopAllRunning);
+                        }
+                    }
                 });
                 let w = ui.available_width();
+                let columns = w - 178.; // Reserve the action and menu at every window width.
                 let (header, _) = ui.allocate_exact_size(vec2(w, 24.), Sense::hover());
                 for (offset, label) in [
                     (0., "Instance"),
                     (0.31, "Template"),
-                    (0.53, "State"),
-                    (0.69, "RAM"),
+                    (0.51, "State"),
+                    (0.71, "RAM"),
+                    (0.86, "Disk"),
                 ] {
                     ui.painter().text(
-                        header.left_center() + vec2(12. + offset * w, 0.),
+                        header.left_center() + vec2(12. + offset * columns, 0.),
                         Align2::LEFT_CENTER,
                         label,
                         bold(13.),
@@ -445,26 +457,30 @@ impl FerroDroidApp {
                             BG_CARD
                         },
                     );
-                    let at = |f: f32| r.left_center() + vec2(12. + f * w, 0.);
+                    let at = |f: f32| r.left_center() + vec2(12. + f * columns, 0.);
                     check(
                         p,
                         at(0.) + vec2(10., 0.),
                         18.,
                         self.groups.selected.contains(id),
                     );
-                    self.assets.paint_cover(
-                        ui,
-                        id,
-                        Rect::from_center_size(at(0.) + vec2(66., 0.), vec2(68., 40.)),
-                        6.into(),
-                    );
+                    let thumb = self.previews.enabled && w >= 750.;
+                    if thumb {
+                        self.previews.paint(
+                            ui,
+                            snap,
+                            id,
+                            Rect::from_center_size(at(0.) + vec2(66., 0.), vec2(68., 38.)),
+                        );
+                    }
+                    let name_x = if thumb { 113. } else { 30. };
                     text(
                         p,
-                        at(0.) + vec2(113., 0.),
+                        at(0.) + vec2(name_x, 0.),
                         id,
                         bold(15.),
                         TEXT_PRIMARY,
-                        w * 0.31 - 122.,
+                        columns * 0.31 - name_x - 9.,
                     );
                     text(
                         p,
@@ -472,44 +488,34 @@ impl FerroDroidApp {
                         inst.data_template.as_deref().unwrap_or("Standalone"),
                         FontId::proportional(14.),
                         TEXT_SECONDARY,
-                        w * 0.22 - 16.,
+                        columns * 0.20 - 12.,
                     );
                     let (state, color) = crate::home::status(snap, id);
-                    p.circle_filled(at(0.53), 4., color);
+                    p.circle_filled(at(0.51), 4., color);
                     text(
                         p,
-                        at(0.53) + vec2(12., 0.),
+                        at(0.51) + vec2(12., 0.),
                         state,
                         FontId::proportional(13.),
                         TEXT_SECONDARY,
-                        w * 0.16 - 20.,
+                        columns * 0.20 - 16.,
                     );
-                    let ram = snap
-                        .live_status
-                        .get(id)
-                        .filter(|a| a.state != InstanceState::Stopped)
-                        .map(|a| {
-                            let ram =
-                                format_ram_compact(a.metrics.memory_current_bytes / (1024 * 1024));
-                            match a.metrics.coverage.as_ref() {
-                                Some(c)
-                                    if c.memory_source
-                                        == ferrodroid_core::backend::MemorySource::Unavailable =>
-                                {
-                                    "—".into()
-                                }
-                                Some(c) if !c.memory_complete => format!("{ram}*"),
-                                _ => ram,
-                            }
-                        })
-                        .unwrap_or_else(|| "—".into());
+                    let ram = crate::home::memory(snap, id);
                     text(
                         p,
-                        at(0.69),
+                        at(0.71),
                         &ram,
                         FontId::proportional(13.),
                         TEXT_SECONDARY,
-                        w * 0.31 - 173.,
+                        columns * 0.15 - 4.,
+                    );
+                    text(
+                        p,
+                        at(0.86),
+                        &snap.disk.profile(id),
+                        FontId::proportional(13.),
+                        TEXT_SECONDARY,
+                        columns * 0.14,
                     );
                     if resp.clicked() {
                         self.toggle(id);
@@ -571,26 +577,70 @@ impl FerroDroidApp {
     pub(super) fn templates(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
         let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(30, 24));
         frame.show(ui, |ui| {
+            let has_source = snap
+                .instances
+                .iter()
+                .any(|i| i.data_template.is_none() && dialogs::stopped(snap, &i.id));
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Shared templates").font(bold(24.)));
-                if ui.add(primary_cta("+ Capture template")).clicked() {
-                    self.capture_form.source_instance = snap
-                        .instances
-                        .iter()
-                        .find(|i| i.data_template.is_none())
-                        .map(|i| i.id.clone())
-                        .unwrap_or_default();
-                    self.capture_form.overwrite = false;
-                    self.capture_form.open = true;
-                }
+                ui.label(RichText::new("Shared templates").font(bold(26.)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            has_source && snap.busy_message.is_none(),
+                            primary_cta("+ Capture template"),
+                        )
+                        .on_disabled_hover_text("Stop a standalone instance before capturing it.")
+                        .clicked()
+                    {
+                        self.capture_from(snap, None);
+                    }
+                });
             });
             ui.colored_label(
                 TEXT_SECONDARY,
-                "Capture before sign-in. Cleanup removes known account files only.",
+                "Install the game once. New profiles share the files and keep their own changes.",
             );
-            ui.add_space(12.);
+            ui.add_space(6.);
+            for (step, copy) in [
+                ("1", "Install and update the game in a standalone instance."),
+                ("2", "Stop it before signing in, then capture a template."),
+                (
+                    "3",
+                    "Choose Create profiles and sign in separately in each one.",
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 12., BG_CARD);
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        step,
+                        bold(14.),
+                        ACCENT_AMBER,
+                    );
+                    ui.label(copy);
+                });
+            }
+            ui.add_space(5.);
+            ui.separator();
+            ui.add_space(4.);
             if snap.templates.is_empty() {
-                ui.label("Install and patch your game in a standalone guest first.");
+                ui.label(RichText::new("No templates yet").font(bold(19.)));
+                if snap.instances.iter().all(|i| i.data_template.is_some()) {
+                    if ui
+                        .add(secondary_action("+ New standalone instance"))
+                        .clicked()
+                    {
+                        self.create_form = CreateFormState {
+                            open: true,
+                            base_name: "source".into(),
+                            ..Default::default()
+                        };
+                    }
+                } else if !has_source {
+                    ui.colored_label(TEXT_MUTED, "Stop a standalone instance to enable capture.");
+                }
             }
             for tpl in &snap.templates {
                 let deps: Vec<_> = snap
@@ -609,8 +659,9 @@ impl FerroDroidApp {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&tpl.name).font(bold(18.)));
+                        ui.colored_label(ACCENT_AMBER, snap.disk.template(&tpl.name));
                         if tpl.sanitized_identity {
-                            status_pill(ui, "Identity cleanup enabled", STATUS_ONLINE);
+                            status_pill(ui, "Identity cleanup applied", STATUS_ONLINE);
                         } else {
                             status_pill(ui, "May include logins", STATUS_ECO);
                         }
@@ -625,16 +676,41 @@ impl FerroDroidApp {
                         format!("Source  ·  {source}      Image  ·  {image}"),
                     );
                     if !deps.is_empty() {
-                        let dependents = format!("Guests ({})  ·  {}", deps.len(), deps.join(", "));
-                        ui.colored_label(TEXT_SECONDARY, dependents);
+                        let dependents =
+                            format!("Profiles ({})  ·  {}", deps.len(), deps.join(", "));
+                        ui.add(
+                            egui::Label::new(RichText::new(&dependents).color(TEXT_SECONDARY))
+                                .truncate(),
+                        )
+                        .on_hover_text(&dependents);
                     }
                     ui.horizontal(|ui| {
-                        if ui.add(primary_cta("Create guests…")).clicked() {
-                            self.create_form.template = Some(tpl.name.clone());
-                            self.create_form.base_name =
-                                tpl.name.split('-').next().unwrap_or("guest").into();
-                            self.create_form.count = 4;
-                            self.create_form.open = true;
+                        if ui
+                            .add_enabled(
+                                snap.busy_message.is_none(),
+                                primary_cta("Create profiles…"),
+                            )
+                            .clicked()
+                        {
+                            let prefix = tpl.name.strip_suffix("-base").unwrap_or(&tpl.name);
+                            let mut base_name = prefix.to_string();
+                            for index in 2.. {
+                                if !(1..=4).any(|n| {
+                                    snap.instances
+                                        .iter()
+                                        .any(|i| i.id == format!("{base_name}-{n}"))
+                                }) {
+                                    break;
+                                }
+                                base_name = format!("{prefix}-{index}");
+                            }
+                            self.create_form = CreateFormState {
+                                template: Some(tpl.name.clone()),
+                                base_name,
+                                count: 4,
+                                open: true,
+                                ..Default::default()
+                            };
                         }
                         let can_delete = deps.is_empty() && snap.busy_message.is_none();
                         let button = secondary_action("Delete template…");
@@ -654,19 +730,35 @@ impl FerroDroidApp {
             }
         });
         if let Some(name) = self.confirm_delete_template.clone() {
-            let modal = egui::Modal::new("remove_template".into()).show(ui.ctx(), |ui| {
-                ui.label(format!("Permanently delete template “{name}”?"));
-                ui.horizontal(|ui| {
-                    if ui.add(danger_action("Delete permanently")).clicked() {
-                        self.dispatch(UiAction::DeleteTemplate(name));
-                        self.confirm_delete_template = None;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.confirm_delete_template = None;
-                    }
-                });
-            });
-            if modal.should_close() {
+            let closed = dialog(
+                ui.ctx(),
+                "remove_template",
+                "Delete template?",
+                420.,
+                |ui| {
+                    ui.label(format!("Remove the shared files for {name}? The original standalone instance is kept."));
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                snap.busy_message.is_none()
+                                    && !snap
+                                        .instances
+                                        .iter()
+                                        .any(|i| i.data_template.as_ref() == Some(&name)),
+                                danger_action("Delete permanently"),
+                            )
+                            .clicked()
+                        {
+                            self.dispatch(UiAction::DeleteTemplate(name));
+                            self.confirm_delete_template = None;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.confirm_delete_template = None;
+                        }
+                    });
+                },
+            );
+            if closed {
                 self.confirm_delete_template = None;
             }
         }
@@ -708,7 +800,9 @@ fn menu(ui: &Ui, resp: &egui::Response, items: impl FnOnce(&mut Ui)) {
         side,
         egui::popup::PopupCloseBehavior::CloseOnClick,
         |ui| {
-            ui.set_min_width(180.);
+            ui.set_width(202.);
+            ui.spacing_mut().item_spacing.y = 5.;
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             items(ui);
         },
     );

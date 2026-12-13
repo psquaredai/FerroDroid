@@ -2,13 +2,15 @@
 
 [Current launcher screenshot](images/launcher.png) · [Group controls](../README.md#saved-groups) · [Rust implementation](../crates/ferrodroid-ui/src/home.rs)
 
-The original mockup below shows “Evening run”, an example group of four guests. The implementation uses the local library and saved groups. A fresh installation opens Quick Setup.
+The original mockup below shows “Evening run”, an example group of four guests. The implementation uses the local library and saved groups. A fresh installation shows Android downloads and first-instance setup in Quick launch.
 
 ![Original Home design showing four stopped guests](images/launcher-concept.png)
 
 ## Interaction details
 
 The group menu offers saved groups and quick selections. Checkmarks control which instances to start. Deselecting a member leaves it in the group. Selecting a guest outside the active group switches to a custom selection. The summary uses the selected instances’ template and display settings.
+
+Disk usage covers the selected profiles. Each template contributes once to the orange segment. The blue segment sums the individual directories shown under Profile disk, including any standalone guests. The meter shows the split within the selection. It does not show the remaining capacity of the drive. The launcher requests allocated byte counts from the engine on a background thread and can measure readable directories locally when the engine is offline.
 
 | Current state | Primary action |
 | --- | --- |
@@ -19,11 +21,17 @@ The group menu offers saved groups and quick selections. Checkmarks control whic
 | All running with the display open | Minimize the launcher to reveal the display. Switch windows manually if needed |
 | All running with the display closed | Show recovery instructions |
 
-The launcher renders text, status dots, controls and selection marks in egui. It uses Noto Sans or DejaVu Sans when available and falls back to egui's bundled fonts. The cover for a guest depends on its identifier so sorting the library keeps the same illustration.
+The launcher renders text, status dots, controls and selection marks in egui. It uses Noto Sans or DejaVu Sans when available and falls back to egui's bundled fonts. The sidebar lists saved groups. Each row shows the guest name, state, memory use and resolution. Hover over the name for resource details or over a preview for a larger picture.
 
-## Artwork
+## Live previews
 
-The built-in Imagegen tool generated the [panorama](../crates/ferrodroid-ui/assets/volcanic-horizon.jpg) and [four-cover texture](../crates/ferrodroid-ui/assets/landscapes.jpg) from the mockup. The panorama is packaged at 2046 × 682 for the initial egui texture limit. The launcher samples each quadrant of the cover texture separately.
+The launcher requests a frame about every 300 ms while a guest list is visible and previews are enabled. The compositor renders up to 16 surfaces to a small offscreen buffer, including the background surfaces in single view. It sends 192 × 108 RGBA thumbnails to a local socket restricted to the same user. The launcher keeps the previews in memory.
+
+The compositor finds the Android init PID from each Wayland peer. The launcher matches that PID against the daemon’s running instances. An unknown guest, a stopped instance or an older compositor gets a placeholder. The order of the rows can differ from the display grid.
+
+## Artwork from the original mockup
+
+The built-in Imagegen tool generated the [panorama](../crates/ferrodroid-ui/assets/volcanic-horizon.jpg) and [four-cover texture](../crates/ferrodroid-ui/assets/landscapes.jpg) from the mockup. The panorama is packaged at 2046 × 682 for the initial egui texture limit. The earlier launcher sampled each quadrant of the cover texture separately. The current build no longer embeds the panorama or covers.
 
 <details>
 <summary>Design reference and generation prompt</summary>

@@ -24,6 +24,10 @@ type ValidationResult<T = ()> = Result<T, String>;
 pub fn validate_request(req: DaemonRequest, peer_uid: u32) -> ValidationResult<DaemonRequest> {
     match req {
         DaemonRequest::Ping | DaemonRequest::Doctor | DaemonRequest::ListInstances => Ok(req),
+        DaemonRequest::DiskUsage { ref layer } => {
+            layer.validate()?;
+            Ok(req)
+        }
         DaemonRequest::StartInstance {
             config,
             wayland_socket,

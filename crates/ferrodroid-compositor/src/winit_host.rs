@@ -170,6 +170,7 @@ pub fn run_compositor_with_daemon(
         &config.socket_name,
     )?
     .canonicalize()?;
+    let mut previews = crate::preview::Server::start(&display_path);
     let mut guest_fps = crate::guest_fps::GuestFps::new(
         daemon,
         display_path,
@@ -844,6 +845,10 @@ pub fn run_compositor_with_daemon(
             }
         }
 
+        if let Some(server) = previews.as_mut() {
+            server.poll(backend.renderer(), &dh, &surfaces);
+        }
+
         // Keep CPU usage tiny when idle or waiting for next frame slice.
         std::thread::sleep(Duration::from_millis(4));
     }
@@ -862,7 +867,7 @@ fn collect_surfaces(state: &FerroCompositorState) -> Vec<WlSurface> {
 /// Logical size of the content a surface currently shows (buffer size adjusted for
 /// `buffer_scale`, buffer transform and `wp_viewport`). Falls back to
 /// [`DEFAULT_SURFACE_SIZE`] until the first buffer is committed.
-fn surface_size(surface: &WlSurface) -> SurfaceSize {
+pub(crate) fn surface_size(surface: &WlSurface) -> SurfaceSize {
     if !surface.is_alive() {
         return DEFAULT_SURFACE_SIZE;
     }

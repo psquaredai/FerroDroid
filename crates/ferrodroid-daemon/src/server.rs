@@ -287,6 +287,31 @@ async fn dispatch(
         DaemonRequest::Doctor => DaemonResponse::Doctor {
             report: DiagnosticReport::collect(),
         },
+        DaemonRequest::DiskUsage { layer } => {
+            // Directory walks must never block status or guest control RPCs.
+            static SCAN: Semaphore = Semaphore::const_new(1);
+            let Ok(permit) = SCAN.try_acquire() else {
+                return DaemonResponse::Error {
+                    message: "Disk scan busy".into(),
+                };
+            };
+            let paths = backend.data_paths().clone();
+            match tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                ferrodroid_core::storage::measure(&paths, &layer)
+            })
+            .await
+            {
+                Ok(Ok(usage)) => DaemonResponse::DiskUsage {
+                    bytes: usage.bytes,
+                    device: usage.device,
+                    inode: usage.inode,
+                },
+                _ => DaemonResponse::Error {
+                    message: "Disk usage unavailable".into(),
+                },
+            }
+        }
         DaemonRequest::ListInstances => match backend.list_statuses().await {
             Ok(instances) => DaemonResponse::InstanceList { instances },
             Err(err) => DaemonResponse::Error {
@@ -428,6 +453,47 @@ mod tests {
         match response {
             DaemonResponse::Error { message } => message,
             other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn measures_named_layers_only_and_rejects_traversal() {
+        use ferrodroid_core::protocol::DiskLayer;
+        use std::{fs, os::unix::fs::MetadataExt};
+        let server = start_server(
+            AccessPolicy::new(uid(), AccessSource::OwnUid),
+            ServerLimits::default(),
+        );
+        let mut stream = UnixStream::connect(&server.socket).await.unwrap();
+        let paths = FerroPaths::from_root(server._dir.0.join("data"), server._dir.0.join("run"));
+        for (layer, dir) in [
+            (
+                DiskLayer::Instance("guest".into()),
+                paths.instance_dir("guest"),
+            ),
+            (
+                DiskLayer::Template("base".into()),
+                paths.template_data_base("base"),
+            ),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("test");
+            fs::write(&file, vec![7; 16384]).unwrap();
+            let meta = dir.metadata().unwrap();
+            let expected = 512 * (meta.blocks() + file.metadata().unwrap().blocks());
+            let req = line(&DaemonRequest::DiskUsage { layer });
+            let reply = roundtrip(&mut stream, &req).await;
+            assert!(
+                matches!(reply, DaemonResponse::DiskUsage { bytes, device, inode }
+                if (bytes, device, inode) == (expected, meta.dev(), meta.ino()))
+            );
+        }
+        for layer in [
+            DiskLayer::Instance("../x".into()),
+            DiskLayer::Template("..".into()),
+        ] {
+            let req = line(&DaemonRequest::DiskUsage { layer });
+            assert!(error_text(roundtrip(&mut stream, &req).await).contains("rejected request"));
         }
     }
 

@@ -8,6 +8,23 @@ use crate::doctor::DiagnosticReport;
 /// Preserve the existing text-only Error response for older clients.
 pub const LOW_HOST_MEMORY: &str = "Low host memory.";
 
+/// Only named data layers can be measured. No client-supplied paths.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskLayer {
+    Instance(String),
+    Template(String),
+}
+
+impl DiskLayer {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Instance(id) => crate::validation::validate_instance_id(id),
+            Self::Template(name) => crate::validation::validate_name_component("template", name),
+        }
+    }
+}
+
 /// Line-delimited JSON RPC requests sent from unprivileged `ferrodroid` / `ferrodroid-ui`
 /// to privileged `ferrodroidd` over Unix domain socket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,6 +34,9 @@ pub enum DaemonRequest {
     Ping,
     Doctor,
     ListInstances,
+    DiskUsage {
+        layer: DiskLayer,
+    },
     StartInstance {
         config: InstanceConfig,
         /// Optional host-side nested Wayland socket path created by the unprivileged compositor.
@@ -44,6 +64,11 @@ pub enum DaemonRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum DaemonResponse {
+    DiskUsage {
+        bytes: u64,
+        device: u64,
+        inode: u64,
+    },
     Pong {
         version: String,
         pid: u32,

@@ -13,7 +13,7 @@ In [one Epic Seven test](#disk-space), four instances shared a 9.54 GiB template
 
 ![FerroDroid launcher with four 720p profiles selected](docs/images/launcher.png)
 
-*The launcher shows cover art for the selected profiles. The live Android grid opens in a separate window.*
+*The four profiles are stopped here. Once they start, hover over a live preview to enlarge it. The Android grid opens in a separate window.*
 
 ## Quick start
 
@@ -54,13 +54,13 @@ Keep all three binaries in `target/release` together so the launcher can find th
 ./target/release/ferrodroid-ui
 ```
 
-1. In **Quick Setup**, choose **Download GAPPS** for Google Play or **Vanilla** for Android without Google apps.
-2. If your game needs ARM translation, choose **Install Houdini** or **libndk**. You can skip this step for x86 apps.
-3. Click **Create Instance**. Give the instance a name, select **1280 × 720** and leave **Game Template** on **None (Standalone)**. If you installed libndk, select **NDK** under **ARM64 Engine**. Click **Create**.
+1. In **Quick launch**, choose **Download GApps** for Google Play or **Download Vanilla** for Android without Google apps.
+2. If your game needs ARM translation, choose **Install Houdini** or **Install libndk**. You can skip this step for x86 apps.
+3. Click **Create instance**. Give the instance a name, select **1280 × 720** and leave **Game template** on **Standalone**. If you installed libndk, select **libndk** under **ARM translation**. Click **Create**.
 4. If the engine is offline, click **Start engine** and review the PolicyKit prompt. The [optional systemd service](#optional-systemd-setup) starts the engine on demand.
-5. Once you see **Engine online**, open **Instances** and click **Launch** next to your instance. Android opens in a separate window.
+5. Once you see **Engine online**, open **All instances** and click **Launch** next to your instance. Android opens in a separate window.
 
-Try dragging down the Android notification shade. Change a setting, then click **Stop** in **Instances** before closing the display. Start the instance again and check that Android kept the setting. [Watch the task count](#monitoring-guest-resources) during this first run.
+Try dragging down the Android notification shade. Change a setting, then click **Stop** in **All instances** before closing the display. Start the instance again and check that Android kept the setting. [Watch the task count](#monitoring-guest-resources) during this first run.
 
 ### Updating images
 
@@ -90,13 +90,19 @@ Click a tile in the **Android display window** to focus it. The title bar shows 
 
 ## Saved groups
 
-A group remembers which instances you want to launch together. In **Instances**, click **Clear**, select the rows you want and choose **Save group**. Give the group a name and save it.
+A group remembers which instances you want to launch together. In **All instances**, click **Clear**, select the rows you want and choose **Save group**. Give the group a name and save it.
 
-On **Home**, use the arrow next to the group name to switch groups. The shortcuts for 1, 2, 4 or 8 guests select instances created from templates first.
+Pick a saved group in the sidebar. For a one-off selection, use the arrow next to **Quick launch**. The shortcuts for 1, 2, 4 or 8 guests select instances created from templates first.
 
-- Click a card to include or skip that guest for this launch. **Launch** counts only selected guests that are stopped. The **…** menu controls a single guest.
-- **Edit group** changes the saved list. Deleting a group leaves its instances intact. If an instance goes missing, its card stays in the group until you remove it.
-- **View all** lists every instance, its state and RAM use. **Manage** opens the shared template. **Settings** covers display defaults, images and diagnostics.
+- Click a row to include or skip that guest for this launch. **Launch** counts only selected guests that are stopped. The **…** menu controls a single guest.
+- **Edit group** changes the saved list. Deleting a group leaves its instances intact. If an instance goes missing, its row stays in the group until you remove it.
+- **All instances** lists every instance, its state, RAM and disk use. **Manage** opens the shared template. **Settings** covers display defaults, images and diagnostics.
+
+**Disk usage** follows your selection. Orange counts each shared template once. Blue adds the selected profile directories, including saves, caches and later updates. **Profile disk** shows each profile’s contribution. Android images and ARM translation are separate. The figures estimate allocated blocks, so files that share physical blocks through reflinks can count more than once.
+
+The launcher scans in the background about once a minute. Click **Refresh** to measure again. A dash means the size is unavailable. Protected Android directories require a matching [engine build](#optional-systemd-setup). If a measurement is missing, the launcher shows a message in place of the total.
+
+Turn off **Live previews** for a compact list. Previews require the matching FerroDroid compositor. If you upgraded while a display was open, stop your guests and reopen the display to use the new build.
 
 The launcher saves groups and your last selection in `launcher-groups.toml` under the **Data Root** shown by `ferrodroid doctor`.
 
@@ -108,9 +114,9 @@ A template is a read-only copy of a stopped instance’s Android `/data` directo
 > **Capture the template before signing in.** FerroDroid removes selected Android identifiers and known Epic Seven profile files. Other apps may keep you signed in. Full clones and captures with `--keep-accounts` can copy logins. Keep the original data until you’ve checked access to each profile.
 
 1. Install and patch the game in a standalone instance. Stop the instance at the login screen.
-2. Open **Templates → Capture template**, select the stopped instance, name the template and click **Capture Template**.
-3. Choose **Create guests…**. Check the name prefix and number of guests, then click **Create**.
-4. In **Instances**, click **Clear**, select the new guests and click **Launch**. Check for `Sync: OFF` in the display title bar before signing in to each guest separately.
+2. Open **Templates → Capture template** or choose **Capture template…** from the stopped instance’s **…** menu. Check the source, name the template and click **Capture template**.
+3. Choose **Create profiles…** on the template. Check the name prefix and number of guests, then click **Create** or **Create 4 instances** for a batch of four.
+4. In **All instances**, click **Clear**, select the new guests and click **Launch**. Check for `Sync: OFF` in the display title bar before signing in to each guest separately.
 
 <details>
 <summary>Updating a template and rebasing guests</summary>
@@ -207,7 +213,7 @@ The FPS figures count frames presented by Android, including repeats. The test e
 
 ### Monitoring guest resources
 
-Hover over a guest card or instance row to see how many of its **8,192 tasks** are in use. Threads count toward this limit. The daemon checks each running guest about every two seconds, even when the launcher is closed.
+Hover over a guest name to see how many of its **8,192 tasks** are in use. Threads count toward this limit. The daemon checks each running guest about every two seconds, even when the launcher is closed.
 
 - **High load** means the guest is still running. Check the reason and save your progress.
 - **Overload protection unavailable** means the daemon cannot monitor this guest. Watch it yourself until monitoring recovers.
@@ -240,7 +246,7 @@ Freezing a guest requires a complete membership check. If the launcher shows **P
 
 ### Recovering after an engine restart
 
-1. In **Instances**, select **Recovery** next to the affected guest. From the CLI, run `ferrodroid instance status guest-1` with your own guest ID and read the `recovery` field. The daemon blocks conflicting operations when it detects a guest from an earlier session.
+1. In **All instances**, select **Recovery** next to the affected guest. From the CLI, run `ferrodroid instance status guest-1` with your own guest ID and read the `recovery` field. The daemon blocks conflicting operations when it detects a guest from an earlier session.
 2. Save progress in any responsive guest. Stop the guests the current engine still controls. Leave guest files, templates and ownership records intact.
 3. When you can safely restart the host, reboot and check the guest status again. The default runtime directory is temporary. If recovery is still required, keep the data intact and report the redacted status and engine logs.
 

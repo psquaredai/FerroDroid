@@ -7,143 +7,140 @@ use ferrodroid_core::{
 
 impl FerroDroidApp {
     pub(super) fn navigation(&mut self, ctx: &egui::Context, snap: &UiSnapshot, s: f32) {
-        let h = 61. * s;
-        egui::TopBottomPanel::top("navigation")
-            .exact_height(h)
+        egui::SidePanel::left("sidebar")
+            .exact_width(244. * s)
+            .resizable(false)
             .frame(egui::Frame::NONE.fill(BG_BAR))
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 let p = ui.painter().clone();
-                let y = r.center().y;
-                let compact = r.width() < 1050.;
-                let left = if compact { 18. } else { 38. * s };
-                p.hline(
-                    r.x_range(),
-                    r.bottom() - 0.5,
-                    Stroke::new(1.0_f32, BORDER_HAIRLINE),
-                );
-                paint_ferro_emblem(&p, pos2(left + 19. * s, y), 19. * s);
-                let word = p.text(
-                    pos2(left + 56. * s, y),
+                let at = |x, y| r.min + vec2(x, y) * s;
+                let rule = Stroke::new(1.0_f32, BORDER_HAIRLINE);
+                p.vline(r.right() - 0.5, r.y_range(), rule);
+                paint_ferro_emblem(&p, at(36., 41.), 17. * s);
+                p.text(
+                    at(66., 41.),
                     Align2::LEFT_CENTER,
                     "FerroDroid",
-                    bold(27. * s),
+                    bold(23. * s),
                     TEXT_PRIMARY,
                 );
-                let gap = if compact { 14. } else { 32. * s };
-                let mut x = word.right() + gap + if compact { 0. } else { 13. * s };
-                p.vline(
-                    x,
-                    y - 12. * s..=y + 12. * s,
-                    Stroke::new(1.0_f32, TEXT_MUTED),
-                );
-                x += gap;
-                for (tab, label) in [
-                    (NavTab::Home, "Home"),
-                    (NavTab::Instances, "Instances"),
-                    (NavTab::Templates, "Templates"),
-                    (NavTab::Settings, "Settings"),
+                for (tab, label, y) in [
+                    (NavTab::Home, "Quick launch", 108.),
+                    (NavTab::Instances, "All instances", 154.),
+                    (NavTab::Templates, "Templates", 200.),
+                    (NavTab::Settings, "Settings", r.height() / s - 95.),
                 ] {
-                    let active = self.tab == tab;
-                    let width = match tab {
-                        NavTab::Home => 80.,
-                        NavTab::Instances => 112.,
-                        NavTab::Templates => 115.,
-                        NavTab::Settings => 98.,
-                    } * s;
-                    let area = Rect::from_min_size(pos2(x, r.top()), vec2(width, h));
-                    let resp = ui
-                        .interact(area, ui.id().with(tab), Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if resp.clicked() {
+                    let active =
+                        self.tab == tab && (tab != NavTab::Home || self.groups.active.is_none());
+                    let count = (tab == NavTab::Instances).then_some(snap.instances.len());
+                    let row = Rect::from_min_size(at(13., y - 21.), vec2(218., 42.) * s);
+                    if nav_row(ui, row, label, count, active, Some(tab), s) {
+                        if tab == NavTab::Home {
+                            self.groups.active = None;
+                            self.groups.quick.clone_from(&self.groups.selected);
+                            self.persist();
+                        }
                         self.tab = tab;
                     }
-                    if active {
-                        p.rect_filled(
-                            Rect::from_min_size(pos2(x, r.bottom() - 4.), vec2(width, 4.)),
-                            0.,
-                            ACCENT_AMBER,
-                        );
-                    }
-                    p.text(
-                        area.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        if active {
-                            bold(20. * s)
-                        } else {
-                            FontId::proportional(20. * s)
-                        },
-                        if resp.hovered() {
-                            ACCENT_AMBER_LIGHT
-                        } else {
-                            TEXT_PRIMARY
-                        },
-                    );
-                    x += width + gap;
                 }
-                let new = Rect::from_center_size(pos2(r.right() - 72. * s, y), vec2(94., 36.) * s);
-                let resp = ui
-                    .interact(new, ui.id().with("new"), Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                p.rect_stroke(
-                    new,
-                    14.,
-                    Stroke::new(
-                        1.0_f32,
-                        if resp.hovered() {
-                            ACCENT_AMBER
-                        } else {
-                            TEXT_SECONDARY
-                        },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
+                p.hline(at(23., 0.).x..=at(222., 0.).x, at(0., 245.).y, rule);
                 p.text(
-                    new.center(),
+                    at(29., 278.),
+                    Align2::LEFT_CENTER,
+                    "Groups",
+                    bold(15. * s),
+                    TEXT_MUTED,
+                );
+                let add = ui
+                    .interact(
+                        Rect::from_center_size(at(205., 278.), Vec2::splat(35. * s)),
+                        ui.id().with("new-group"),
+                        Sense::click(),
+                    )
+                    .on_hover_text("New group")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                p.text(
+                    add.rect.center(),
                     Align2::CENTER_CENTER,
-                    "+ New",
-                    FontId::proportional(19. * s),
-                    TEXT_PRIMARY,
+                    "+",
+                    FontId::proportional(26. * s),
+                    if add.hovered() {
+                        ACCENT_AMBER
+                    } else {
+                        TEXT_PRIMARY
+                    },
                 );
-                if resp.clicked() {
-                    self.create_form = CreateFormState::default();
-                    self.create_form.open = true;
+                if add.clicked() {
+                    self.edit_group(false)
                 }
-                let edge = new.left() - 28. * s;
-                p.vline(
-                    edge,
-                    y - 12. * s..=y + 12. * s,
-                    Stroke::new(1.0_f32, TEXT_MUTED),
-                );
-                let (status, color) = if snap.daemon_online {
+                let groups =
+                    Rect::from_min_max(at(13., 306.), pos2(at(231., 0.).x, r.bottom() - 132. * s));
+                let mut choice = None;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(groups), |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("saved-groups")
+                        .show(ui, |ui| {
+                            for (name, members) in &self.groups.saved {
+                                let (row, _) = ui.allocate_exact_size(
+                                    vec2(ui.available_width(), 42. * s),
+                                    Sense::hover(),
+                                );
+                                if nav_row(
+                                    ui,
+                                    row,
+                                    name,
+                                    Some(members.len()),
+                                    self.tab == NavTab::Home
+                                        && self.groups.active.as_ref() == Some(name),
+                                    None,
+                                    s,
+                                ) {
+                                    choice = Some(name.clone());
+                                }
+                            }
+                            if self.groups.saved.is_empty() {
+                                ui.add_space(3.);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(12. * s);
+                                    if ui.link("Create group").clicked() {
+                                        self.edit_group(false);
+                                    }
+                                });
+                            }
+                        });
+                });
+                if let Some(name) = choice {
+                    self.groups.choose(&name);
+                    self.tab = NavTab::Home;
+                    self.persist();
+                }
+                p.hline(at(23., 0.).x..=at(222., 0.).x, r.bottom() - 63. * s, rule);
+                let (label, color) = if snap.daemon_online {
                     ("Engine online", STATUS_ONLINE)
                 } else if snap.last_refresh.is_some() {
                     ("Start engine", ACCENT_AMBER)
                 } else {
                     ("Checking…", TEXT_MUTED)
                 };
-                let status_rect = p.text(
-                    pos2(edge - 26. * s, y),
-                    Align2::RIGHT_CENTER,
-                    status,
-                    FontId::proportional(18. * s),
+                let y = r.bottom() - 32. * s;
+                p.circle_filled(pos2(at(36., 0.).x, y), 4.5 * s, color);
+                let engine = p.text(
+                    pos2(at(54., 0.).x, y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    FontId::proportional(15. * s),
                     if snap.daemon_online {
-                        TEXT_PRIMARY
+                        TEXT_SECONDARY
                     } else {
                         color
                     },
                 );
-                p.circle_filled(pos2(status_rect.left() - 18. * s, y), 6. * s, color);
                 if !snap.daemon_online
                     && snap.last_refresh.is_some()
                     && snap.busy_message.is_none()
                     && ui
-                        .interact(
-                            status_rect.expand(6.),
-                            ui.id().with("engine"),
-                            Sense::click(),
-                        )
+                        .interact(engine.expand(6.), ui.id().with("engine"), Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                 {
@@ -151,7 +148,6 @@ impl FerroDroidApp {
                 }
             });
     }
-
     pub(super) fn footer(&self, ctx: &egui::Context, snap: &UiSnapshot, s: f32) {
         egui::TopBottomPanel::bottom("footer")
             .exact_height(61. * s)
@@ -166,7 +162,7 @@ impl FerroDroidApp {
                     Stroke::new(1.0_f32, BORDER_HAIRLINE),
                 );
                 p.circle_filled(
-                    pos2(44. * s, y),
+                    pos2(r.left() + 34. * s, y),
                     6. * s,
                     if snap.compositor_online {
                         STATUS_ONLINE
@@ -211,7 +207,7 @@ impl FerroDroidApp {
                             pos2(x, y),
                             Align2::RIGHT_CENTER,
                             name,
-                            FontId::proportional(17.5 * s),
+                            FontId::proportional(15. * s),
                             TEXT_SECONDARY,
                         )
                         .left()
@@ -236,11 +232,11 @@ impl FerroDroidApp {
                 }
                 text(
                     p,
-                    pos2(67. * s, y),
+                    pos2(r.left() + 50. * s, y),
                     &label,
-                    FontId::proportional(18. * s),
+                    FontId::proportional(15. * s),
                     TEXT_SECONDARY,
-                    x - 67. * s,
+                    x - r.left() - 55. * s,
                 );
             });
     }
@@ -411,147 +407,94 @@ impl FerroDroidApp {
     }
 
     pub(super) fn home(&mut self, ui: &mut Ui, snap: &UiSnapshot, s: f32, height: f32) {
-        let w = ui.available_width();
-        let setup = snap.instances.is_empty() && self.groups.saved.is_empty();
-        let gap = 12. * s;
-        let inset = 38. * s;
-        let card_w = (w - 2. * inset - 3. * gap) / 4.;
-        let card_h = card_w / 1.87 + 85. * s;
-        let hero_h = (height - card_h - 225. * s).clamp(205. * s, 380. * s);
-        let (hero, _) = ui.allocate_exact_size(vec2(w, hero_h), Sense::hover());
+        let inset = 36. * s;
+        let width = ui.available_width();
+        let welcome = snap.instances.is_empty() && self.groups.saved.is_empty();
+        let compact = height < 680. * s;
+        let header_height = if welcome { 132. } else { 249. };
+        let (head, _) = ui.allocate_exact_size(vec2(width, header_height * s), Sense::hover());
+        let left = head.left() + inset;
+        let right = head.right() - inset;
         let p = ui.painter().clone();
-        let art = hero.expand2(vec2(0., 22. * s)).translate(vec2(0., 22. * s));
-        let crop = cover_uv(self.assets.hero.size_vec2(), art.size());
-        let crop = crop.translate(vec2(0., (1. - crop.height()) * 0.32));
-        p.image(self.assets.hero.id(), art, crop, Color32::WHITE);
-        let dark = Color32::from_rgb(10, 11, 14);
-        let cut = hero.left() + w * 0.49;
-        fade(
-            &p,
-            Rect::from_min_max(art.min, pos2(cut, art.bottom())),
-            false,
-            dark,
-            Color32::TRANSPARENT,
-        );
-        fade(
-            &p,
-            Rect::from_min_max(art.min, pos2(cut, art.bottom())),
-            false,
-            Color32::from_black_alpha(180),
-            Color32::TRANSPARENT,
-        );
-        fade(
-            &p,
-            Rect::from_min_max(
-                pos2(art.left(), art.bottom() - art.height() * 0.36),
-                art.max,
-            ),
-            true,
-            Color32::TRANSPARENT,
-            BG_CANVAS,
-        );
-        let x = hero.left() + 59. * s;
-        let y = hero.center().y - 6. * s;
+        let at = |x, y| pos2(left + x * s, head.top() + y * s);
         if snap.last_refresh.is_none() {
             p.text(
-                pos2(x, y),
+                at(0., 60.),
                 Align2::LEFT_CENTER,
                 "Loading library…",
-                bold(32. * s),
+                bold(24. * s),
                 TEXT_PRIMARY,
             );
             return;
         }
-        if setup {
+        if welcome {
             p.text(
-                pos2(x, y - 46. * s),
-                Align2::LEFT_CENTER,
-                "GET STARTED",
-                bold(18. * s),
-                ACCENT_AMBER,
-            );
-            p.text(
-                pos2(x, y),
+                at(0., 51.),
                 Align2::LEFT_CENTER,
                 "Welcome to FerroDroid",
-                bold(39. * s),
+                bold(34. * s),
                 TEXT_PRIMARY,
             );
             p.text(
-                pos2(x, y + 47. * s),
+                at(0., 98.),
                 Align2::LEFT_CENTER,
                 "Set up Android 13 for your first session.",
-                FontId::proportional(19. * s),
-                TEXT_PRIMARY,
+                FontId::proportional(18. * s),
+                TEXT_SECONDARY,
             );
             egui::Frame::NONE
                 .inner_margin(egui::Margin::symmetric(inset as i8, 8))
                 .show(ui, |ui| self.render_onboarding_wizard(ui, snap));
             return;
         }
-
         let selection = Selection::new(snap, &self.groups.selected);
-        let compact = hero.height() < 300. * s;
-        let unit = if compact { s * 0.82 } else { s };
-        let saved = self.groups.active.is_some();
         let name = self.groups.active.as_deref().unwrap_or("Quick launch");
-        let overline = if saved {
-            "SAVED GROUP"
-        } else {
-            "CURRENT SELECTION"
-        };
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(overline.into(), bold(18. * s), ACCENT_AMBER);
-        job.sections[0].format.extra_letter_spacing = 2.2 * s;
-        let heading = p.layout_job(job);
-        p.galley(
-            pos2(x, y - 94. * unit - heading.size().y / 2.),
-            heading,
-            ACCENT_AMBER,
-        );
+        let button =
+            Rect::from_center_size(pos2(right - 93. * s, at(0., 65.).y), vec2(186., 46.) * s);
+        let edit = button
+            .translate(vec2(-170. * s, 0.))
+            .shrink2(vec2(29. * s, 0.));
         let title = text(
             &p,
-            pos2(x, y - 49. * unit),
+            at(0., 55.),
             name,
-            bold(47. * unit),
+            bold(34. * s),
             TEXT_PRIMARY,
-            w * 0.46,
+            edit.left() - left - 57. * s,
         );
-        let arrow = title.right_center() + vec2(32. * s, 2.);
         let picker = ui
             .interact(
-                Rect::from_min_max(title.min, pos2(arrow.x + 18., title.bottom())),
-                ui.id().with("group_picker"),
+                Rect::from_min_max(title.min, title.max + vec2(40. * s, 3.)),
+                ui.id().with("picker"),
                 Sense::click(),
             )
             .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(format!("{name} · Switch group or choose a quick selection"));
+            .on_hover_text(format!("{name} · Quick selection"));
+        let a = title.right_center() + vec2(22. * s, 1.);
         p.add(egui::Shape::line(
             vec![
-                arrow - vec2(10., 5.) * s,
-                arrow + vec2(0., 5.) * s,
-                arrow + vec2(10., -5.) * s,
+                a - vec2(6., 3.) * s,
+                a + vec2(0., 3.) * s,
+                a + vec2(6., -3.) * s,
             ],
             Stroke::new(
-                2.0_f32,
+                1.7_f32,
                 if picker.hovered() {
                     ACCENT_AMBER
                 } else {
-                    TEXT_PRIMARY
+                    TEXT_MUTED
                 },
             ),
         ));
         self.group_picker(ui, &picker, snap);
-
         text(
             &p,
-            pos2(x, y + 4. * unit),
+            at(0., 104.),
             &selection.summary,
-            FontId::proportional(20. * s),
-            TEXT_PRIMARY,
-            w * 0.53,
+            FontId::proportional(16. * s),
+            TEXT_SECONDARY,
+            right - left,
         );
-        let button = Rect::from_min_size(pos2(x, y + 60. * unit), vec2(216., 54.) * s);
         self.action_button(
             ui,
             button,
@@ -559,127 +502,394 @@ impl FerroDroidApp {
             &selection.action,
             snap.busy_message.is_none(),
         );
-        let edit = Rect::from_min_size(button.right_top() + vec2(21. * s, 0.), vec2(150., 54.) * s);
+        let saved = self.groups.active.is_some();
         let resp = ui
             .interact(edit, ui.id().with("edit_group"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        p.rect(
+        p.rect_filled(
             edit,
-            10.,
-            Color32::from_rgba_unmultiplied(39, 40, 44, 220),
-            Stroke::new(
-                1.0_f32,
-                if resp.hovered() {
-                    TEXT_PRIMARY
-                } else {
-                    TEXT_MUTED
-                },
-            ),
-            egui::StrokeKind::Inside,
+            7.,
+            if resp.hovered() {
+                BORDER_HAIRLINE
+            } else {
+                Color32::from_rgb(48, 50, 53)
+            },
         );
         p.text(
             edit.center(),
             Align2::CENTER_CENTER,
             if saved { "Edit group" } else { "Save group" },
-            FontId::proportional(19. * s),
+            bold(16. * s),
             TEXT_PRIMARY,
         );
         if resp.clicked() {
-            self.edit_group(saved);
+            self.edit_group(saved)
         }
-
-        let ids = self.groups.visible();
-        let rows = ids.len().max(1).div_ceil(4);
-        let grid_h = rows as f32 * (card_h + gap) - gap;
-        let (body, _) = ui.allocate_exact_size(vec2(w, grid_h + 184. * s), Sense::hover());
-        let left = body.left() + inset;
-        let right = body.right() - inset;
-        let y = body.top() + 20. * s;
+        self.disk_meter(
+            ui,
+            snap,
+            Rect::from_min_max(at(0., 130.), pos2(right, at(0., 189.).y)),
+            s,
+        );
         p.text(
-            pos2(left, y),
+            at(0., 227.),
             Align2::LEFT_CENTER,
-            if ids == self.groups.selected {
-                "Selected instances"
-            } else if saved {
-                "Group instances"
-            } else {
-                "Quick selection"
-            },
-            bold(31. * s),
+            "Instances",
+            bold(21. * s),
             TEXT_PRIMARY,
         );
-        if link(ui, pos2(right - 8., y), "View all", s) {
-            self.tab = NavTab::Instances;
+        let ids = self.groups.visible();
+        p.text(
+            at(124., 227.),
+            Align2::LEFT_CENTER,
+            format!("{} selected", self.groups.selected.len()),
+            FontId::proportional(15. * s),
+            TEXT_MUTED,
+        );
+        let new =
+            Rect::from_center_size(pos2(right - 68. * s, at(0., 227.).y), vec2(141., 36.) * s);
+        let resp = ui
+            .interact(new, ui.id().with("new"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        p.text(
+            new.right_center(),
+            Align2::RIGHT_CENTER,
+            "+  New instance",
+            bold(16. * s),
+            if resp.hovered() {
+                ACCENT_AMBER
+            } else {
+                TEXT_PRIMARY
+            },
+        );
+        if resp.clicked() {
+            self.create_form = CreateFormState::default();
+            self.create_form.open = true;
         }
-        let grid_top = body.top() + 65. * s;
-        if ids.is_empty() {
+        let live = ui
+            .interact(
+                new.translate(vec2(-159. * s, 0.)),
+                ui.id().with("live"),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Show small live previews from the display");
+        if live.clicked() {
+            self.previews.enabled = !self.previews.enabled;
+        }
+        let previews = self.previews.enabled;
+        check(
+            &p,
+            live.rect.left_center() + vec2(10. * s, 0.),
+            16. * s,
+            previews,
+        );
+        p.text(
+            live.rect.left_center() + vec2(26. * s, 0.),
+            Align2::LEFT_CENTER,
+            "Live previews",
+            FontId::proportional(15. * s),
+            TEXT_SECONDARY,
+        );
+        let w = right - left;
+        let name_x = left + if previews { 166. * s } else { 48. * s };
+        let state_x = left + w * 0.355;
+        let mem_x = left + w * 0.54;
+        let disk_x = left + w * 0.667;
+        let res_x = left + w * 0.805;
+        let (header, _) = ui.allocate_exact_size(vec2(width, 40. * s), Sense::hover());
+        let y = header.center().y;
+        p.rect_filled(header.shrink2(vec2(inset, 0.)), 5., BG_CARD);
+        for (x, label) in [
+            (name_x, "Name"),
+            (state_x, "Status"),
+            (mem_x, "RAM"),
+            (disk_x, "Profile disk"),
+            (res_x, "Resolution"),
+        ] {
             p.text(
-                pos2(left, grid_top + 32. * s),
+                pos2(x, y),
                 Align2::LEFT_CENTER,
-                "Choose guests from Instances or use the group menu above.",
-                FontId::proportional(18. * s),
+                label,
+                bold(14. * s),
                 TEXT_SECONDARY,
             );
         }
-        for (i, id) in ids.iter().enumerate() {
-            let rect = Rect::from_min_size(
-                pos2(
-                    left + (i % 4) as f32 * (card_w + gap),
-                    grid_top + (i / 4) as f32 * (card_h + gap),
-                ),
-                vec2(card_w, card_h),
+        if previews {
+            p.text(
+                pos2(left + 48. * s, y),
+                Align2::LEFT_CENTER,
+                "Preview",
+                bold(14. * s),
+                TEXT_SECONDARY,
             );
-            if ui.is_rect_visible(rect) {
-                self.card(ui, snap, id, rect, s);
+        }
+        let all = !ids.is_empty() && self.groups.selected == ids;
+        let select = pos2(left + 21. * s, y);
+        check(&p, select, 18. * s, all);
+        if !ids.is_empty()
+            && ui
+                .interact(
+                    Rect::from_center_size(select, Vec2::splat(34. * s)),
+                    ui.id().with("all"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Toggle all rows")
+                .clicked()
+        {
+            self.groups.selected = if all { Default::default() } else { ids.clone() };
+            self.persist();
+        }
+        if ids.is_empty() {
+            ui.add_space(12.);
+            ui.horizontal(|ui| {
+                ui.add_space(inset);
+                if ui.link("Choose profiles from All instances").clicked() {
+                    self.tab = NavTab::Instances;
+                }
+            });
+        }
+        for id in &ids {
+            let (row, _) = ui.allocate_exact_size(
+                vec2(
+                    width,
+                    if previews && !compact {
+                        72. * s
+                    } else {
+                        57. * s
+                    },
+                ),
+                Sense::hover(),
+            );
+            if !ui.is_rect_visible(row) {
+                continue;
+            }
+            let y = row.center().y;
+            let inst = snap.instances.iter().find(|i| i.id == *id);
+            let area =
+                Rect::from_min_max(pos2(left, row.top()), pos2(right - 45. * s, row.bottom()));
+            let response = ui
+                .interact(area, ui.id().with(("select", id)), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.hovered() {
+                p.rect_filled(area, 4., BG_BAR);
+            }
+            p.hline(
+                left..=right,
+                row.bottom() - 0.5,
+                Stroke::new(1.0_f32, BORDER_HAIRLINE),
+            );
+            check(
+                &p,
+                pos2(left + 21. * s, y),
+                18. * s,
+                self.groups.selected.contains(id),
+            );
+            if previews {
+                self.previews.paint(
+                    ui,
+                    snap,
+                    id,
+                    Rect::from_center_size(pos2(left + 96. * s, y), vec2(96., 54.) * s),
+                );
+            }
+            text(
+                &p,
+                pos2(name_x, y),
+                id,
+                bold(17. * s),
+                TEXT_PRIMARY,
+                state_x - name_x - 15. * s,
+            );
+            let (state, color) = if inst.is_some() {
+                status(snap, id)
+            } else {
+                ("Missing", STATUS_DANGER)
+            };
+            p.circle_filled(pos2(state_x + 5. * s, y), 4. * s, color);
+            text(
+                &p,
+                pos2(state_x + 18. * s, y),
+                state,
+                FontId::proportional(15. * s),
+                TEXT_PRIMARY,
+                mem_x - state_x - 24. * s,
+            );
+            text(
+                &p,
+                pos2(mem_x, y),
+                &memory(snap, id),
+                FontId::monospace(15. * s),
+                TEXT_SECONDARY,
+                disk_x - mem_x - 4. * s,
+            );
+            text(
+                &p,
+                pos2(disk_x, y),
+                &snap.disk.profile(id),
+                FontId::monospace(15. * s),
+                TEXT_SECONDARY,
+                res_x - disk_x - 4. * s,
+            );
+            if let Some(inst) = inst {
+                text(
+                    &p,
+                    pos2(res_x, y),
+                    &format!("{} × {}", inst.display.width, inst.display.height),
+                    FontId::monospace(15. * s),
+                    TEXT_SECONDARY,
+                    right - res_x - 42. * s,
+                );
+                self.instance_menu(
+                    ui,
+                    Rect::from_center_size(pos2(right - 19. * s, y), Vec2::splat(38. * s)),
+                    inst,
+                    snap,
+                );
+            }
+            if response.clicked() {
+                self.toggle(id);
+            }
+            if !previews
+                || !response.hovered()
+                || ui.input(|i| i.pointer.hover_pos().is_some_and(|p| p.x >= name_x))
+            {
+                response.on_hover_text(format!("{id}{}", resource_details(snap, id)));
             }
         }
-        let strip = Rect::from_min_size(
-            pos2(left, grid_top + grid_h + 38. * s),
-            vec2(right - left, 64. * s),
+        let (base, _) = ui.allocate_exact_size(
+            vec2(width, if compact { 42. } else { 66. } * s),
+            Sense::hover(),
         );
-        p.rect(
-            strip,
-            12.,
-            Color32::from_rgb(29, 31, 36),
-            Stroke::new(1.0_f32, BORDER_HAIRLINE),
-            egui::StrokeKind::Inside,
+        let y = base.center().y;
+        p.text(
+            pos2(left, y),
+            Align2::LEFT_CENTER,
+            if selection.template.is_some() {
+                "Shared template"
+            } else {
+                "Templates"
+            },
+            FontId::proportional(16. * s),
+            TEXT_MUTED,
         );
-        let center = pos2(left + 47. * s, strip.center().y);
-        layers(&p, center, s);
-        let label = if selection.template.is_some() {
-            "Shared template"
-        } else {
-            "Templates"
-        };
-        let end = p
-            .text(
-                pos2(left + 83. * s, center.y),
-                Align2::LEFT_CENTER,
-                label,
-                bold(21. * s),
-                TEXT_PRIMARY,
-            )
-            .right()
-            + 30. * s;
-        p.vline(
-            end,
-            center.y - 12. * s..=center.y + 12. * s,
-            Stroke::new(1.0_f32, TEXT_MUTED),
-        );
-        let base = selection.template.as_deref().unwrap_or("Browse templates");
         text(
             &p,
-            pos2(end + 31. * s, center.y),
-            base,
-            FontId::proportional(20. * s),
+            pos2(left + 155. * s, y),
+            selection.template.as_deref().unwrap_or("Browse templates"),
+            FontId::monospace(15. * s),
             TEXT_PRIMARY,
-            right - end - 230. * s,
+            w - 310. * s,
         );
-        if link(ui, pos2(right - 30. * s, center.y), "Manage", s) {
+        if link(ui, pos2(right - 8., y), "Manage", s * 0.82) {
             self.tab = NavTab::Templates;
             self.template_target = selection.template;
         }
     }
+    fn disk_meter(&mut self, ui: &mut Ui, snap: &UiSnapshot, r: Rect, s: f32) {
+        let ids = &self.groups.selected;
+        let p = ui.painter();
+        let y = r.top() + 16. * s;
+        let x = |v: f32| pos2(r.left() + v * s, y);
+        let private = Color32::from_rgb(128, 191, 226);
+        let track = Rect::from_min_size(x(0.) + vec2(0., 25. * s), vec2(r.width(), 9. * s));
+        p.rect_filled(track, 3., BORDER_HAIRLINE);
+        let refresh = ui.interact(
+            Rect::from_center_size(pos2(r.right() - 34. * s, y), vec2(72., 32.) * s),
+            ui.id().with("refresh-storage"),
+            Sense::click(),
+        );
+        p.text(
+            pos2(r.right(), y),
+            Align2::RIGHT_CENTER,
+            if snap.disk.scanning {
+                "Scanning…"
+            } else {
+                "Refresh"
+            },
+            FontId::proportional(14. * s),
+            if refresh.hovered() {
+                ACCENT_AMBER
+            } else {
+                TEXT_MUTED
+            },
+        );
+        if !snap.disk.scanning
+            && refresh
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+        {
+            self.bridge.send(UiAction::Refresh);
+        }
+        p.text(
+            x(0.),
+            Align2::LEFT_CENTER,
+            "Disk usage",
+            bold(17. * s),
+            TEXT_PRIMARY,
+        );
+        let totals = snap.disk.total(snap, ids);
+        let hint = if ids.is_empty() {
+            "Select profiles to see their disk usage"
+        } else if totals.is_some() {
+            ""
+        } else if snap.disk.scanning {
+            "Measuring selected profiles…"
+        } else if !snap.daemon_online {
+            "Start the engine to read protected files"
+        } else {
+            "Incomplete data · Check profiles and engine version"
+        };
+        if !hint.is_empty() {
+            text(
+                p,
+                x(116.),
+                hint,
+                FontId::proportional(15. * s),
+                TEXT_SECONDARY,
+                r.width() - 210. * s,
+            );
+            return;
+        }
+        let Some(totals) = totals else { return };
+        let total = totals.shared.saturating_add(totals.profiles);
+        p.text(
+            x(116.),
+            Align2::LEFT_CENTER,
+            storage::size(total),
+            bold(18. * s),
+            TEXT_PRIMARY,
+        );
+        let split =
+            track.left() + track.width() * (totals.shared as f64 / total.max(1) as f64) as f32;
+        let mut start = r.right() - 105. * s;
+        for (label, bytes, color, a, b) in [
+            ("profiles", totals.profiles, private, split, track.right()),
+            ("shared", totals.shared, ACCENT_AMBER, track.left(), split),
+        ] {
+            let label = format!("{} {label}", storage::size(bytes));
+            let rect = p.text(
+                pos2(start, y),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(16. * s),
+                TEXT_SECONDARY,
+            );
+            p.circle_filled(rect.left_center() - vec2(12. * s, 0.), 4.5 * s, color);
+            start = rect.left() - 44. * s;
+            if bytes > 0 && b > a {
+                p.rect_filled(
+                    Rect::from_min_max(pos2(a, track.top()), pos2(b, track.bottom())),
+                    3.,
+                    color,
+                );
+            }
+        }
+        ui.interact(track.expand(5. * s), ui.id().with("disk-details"), Sense::hover())
+            .on_hover_text("Selected profiles and their templates. Each template counts once.\nExcludes Android images and ARM translation. Reflinks may share physical blocks.\nProfile disk includes private data, caches and later updates.");
+    }
+
     pub(super) fn action_button(
         &mut self,
         ui: &mut Ui,
@@ -705,7 +915,7 @@ impl FerroDroidApp {
         } else {
             ACCENT_AMBER
         };
-        p.rect_filled(r, 10., fill);
+        p.rect_filled(r, 7., fill);
         let launch = matches!(action, NextAction::Launch(_));
         let offset = if launch {
             vec2(20. * s, 0.)
@@ -716,7 +926,7 @@ impl FerroDroidApp {
             r.center() + offset,
             Align2::CENTER_CENTER,
             action.label(),
-            bold(if launch { 22. * s } else { 19. * s }),
+            bold(16.5 * s),
             Color32::BLACK,
         );
         if launch {
@@ -755,99 +965,9 @@ impl FerroDroidApp {
             }
         }
     }
-
-    fn card(&mut self, ui: &mut Ui, snap: &UiSnapshot, id: &str, r: Rect, s: f32) {
-        let inst = snap.instances.iter().find(|i| i.id == id);
-        let p = ui.painter().clone();
-        let menu = Rect::from_center_size(
-            pos2(r.right() - 34. * s, r.bottom() - 43. * s),
-            Vec2::splat(52. * s),
-        );
-        let clicked = ui
-            .interact(r, ui.id().with(("select", id)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let radius = CornerRadius::same((14. * s) as u8);
-        p.rect_filled(r, radius, BG_CARD);
-        let art = Rect::from_min_max(r.min, pos2(r.right(), r.bottom() - 85. * s));
-        self.assets.paint_cover(
-            ui,
-            id,
-            art,
-            CornerRadius {
-                sw: 0,
-                se: 0,
-                ..radius
-            },
-        );
-        p.rect_filled(
-            art,
-            CornerRadius {
-                sw: 0,
-                se: 0,
-                ..radius
-            },
-            Color32::from_black_alpha(if inst.is_none() {
-                175
-            } else if clicked.hovered() {
-                0
-            } else {
-                32
-            }),
-        );
-        p.rect_stroke(
-            r,
-            radius,
-            Stroke::new(
-                1.0_f32,
-                if clicked.hovered() {
-                    TEXT_MUTED
-                } else {
-                    Color32::from_rgb(72, 75, 84)
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-        check(
-            &p,
-            r.min + vec2(31., 29.) * s,
-            28. * s,
-            self.groups.selected.contains(id),
-        );
-        let x = r.left() + 22. * s;
-        text(
-            &p,
-            pos2(x, r.bottom() - 62. * s),
-            id,
-            bold(23. * s),
-            TEXT_PRIMARY,
-            r.width() - 86. * s,
-        );
-        let (label, color) = if inst.is_none() {
-            ("Missing", STATUS_DANGER)
-        } else {
-            status(snap, id)
-        };
-        let y = r.bottom() - 29. * s;
-        p.circle_filled(pos2(x + 6. * s, y), 5.5 * s, color);
-        text(
-            &p,
-            pos2(x + 23. * s, y),
-            label,
-            FontId::proportional(17.5 * s),
-            TEXT_SECONDARY,
-            r.width() - 98. * s,
-        );
-        if let Some(inst) = inst {
-            self.instance_menu(ui, menu, inst, snap);
-        }
-        if clicked.clicked() && !ui.rect_contains_pointer(menu) {
-            self.toggle(id);
-        }
-        clicked.on_hover_text(format!("{id}{}", resource_details(snap, id)));
-    }
 }
 
-/// Keep the same resource information on home cards and in the instance list.
+/// Keep the same resource information on the group page and in the instance list.
 pub(super) fn resource_details(snap: &UiSnapshot, id: &str) -> String {
     let mut details = snap
         .protection(id)
@@ -1005,5 +1125,103 @@ fn layers(p: &Painter, c: Pos2, s: f32) {
             vec![v - edge, v + down, v + edge],
             stroke,
         ));
+    }
+}
+
+fn nav_row(
+    ui: &mut Ui,
+    r: Rect,
+    label: &str,
+    count: Option<usize>,
+    active: bool,
+    tab: Option<NavTab>,
+    s: f32,
+) -> bool {
+    let response = ui
+        .interact(r, ui.id().with((tab, label)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let p = ui.painter();
+    if active || response.hovered() {
+        p.rect_filled(r, 7., if active { BORDER_HAIRLINE } else { BG_CARD });
+    }
+    if active {
+        p.rect_filled(
+            Rect::from_center_size(r.left_center() + vec2(2., 0.), vec2(3., 29.) * s),
+            2.,
+            ACCENT_AMBER,
+        );
+    }
+    let c = r.left_center() + vec2(24. * s, 0.);
+    let stroke = Stroke::new(1.6 * s, if active { ACCENT_AMBER } else { TEXT_MUTED });
+    match tab {
+        Some(NavTab::Templates) => layers(p, c, s * 0.68),
+        Some(NavTab::Settings) => {
+            for d in [-5., 5.] {
+                p.line_segment([c + vec2(-9., d) * s, c + vec2(9., d) * s], stroke);
+                p.circle_filled(c + vec2(d * 0.7, d) * s, 3. * s, stroke.color);
+            }
+        }
+        Some(NavTab::Home) => {
+            p.add(egui::Shape::closed_line(
+                vec![
+                    c + vec2(-5., -8.) * s,
+                    c + vec2(8., 0.) * s,
+                    c + vec2(-5., 8.) * s,
+                ],
+                stroke,
+            ));
+        }
+        _ => {
+            for x in [-5., 5.] {
+                for y in [-5., 5.] {
+                    p.rect_stroke(
+                        Rect::from_center_size(c + vec2(x, y) * s, Vec2::splat(7. * s)),
+                        1.,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+    }
+    text(
+        p,
+        r.left_center() + vec2(48. * s, 0.),
+        label,
+        if active {
+            bold(16. * s)
+        } else {
+            FontId::proportional(17. * s)
+        },
+        TEXT_PRIMARY,
+        r.width() - if count.is_some() { 90. * s } else { 54. * s },
+    );
+    if let Some(n) = count {
+        p.text(
+            r.right_center() - vec2(16. * s, 0.),
+            Align2::RIGHT_CENTER,
+            n,
+            FontId::proportional(15. * s),
+            TEXT_SECONDARY,
+        );
+    }
+    if label.chars().count() > 13 {
+        response.clone().on_hover_text(label);
+    }
+    response.clicked()
+}
+
+pub(super) fn memory(snap: &UiSnapshot, id: &str) -> String {
+    use ferrodroid_core::backend::MemorySource;
+    let Some(guest) = snap.live_status.get(id).filter(|a| {
+        snap.daemon_online && snap.status_available && a.state != InstanceState::Stopped
+    }) else {
+        return "—".into();
+    };
+    let ram = format!("{} MiB", guest.metrics.memory_current_bytes / (1024 * 1024));
+    match guest.metrics.coverage.as_deref() {
+        Some(c) if c.memory_source == MemorySource::Unavailable => "—".into(),
+        Some(c) if !c.memory_complete => format!("{ram}*"),
+        _ => ram,
     }
 }

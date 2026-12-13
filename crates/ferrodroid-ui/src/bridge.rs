@@ -95,6 +95,7 @@ pub enum UiAction {
 
 #[derive(Debug, Clone, Default)]
 pub struct UiSnapshot {
+    pub disk: crate::storage::DiskSnapshot,
     pub daemon_online: bool,
     pub status_available: bool,
     pub status_error: Option<String>,
@@ -212,6 +213,7 @@ impl BackendBridge {
                 g.doctor = Some(initial_doctor);
             }
             refresh_snapshot(&worker_paths, &socket_name, &worker_state);
+            crate::storage::schedule(&worker_paths, &worker_state, &ctx, false);
             ctx.request_repaint();
 
             loop {
@@ -224,14 +226,22 @@ impl BackendBridge {
                         {
                             socket_name = cs.socket_name.clone();
                         }
+                        let scan = matches!(
+                            action,
+                            UiAction::Refresh
+                                | UiAction::CaptureTemplate { .. }
+                                | UiAction::SaveInstanceConfig(_)
+                        );
                         handle_action(action, &worker_paths, &socket_name, &worker_state, &ctx);
                         refresh_snapshot(&worker_paths, &socket_name, &worker_state);
+                        crate::storage::schedule(&worker_paths, &worker_state, &ctx, scan);
                         last_poll = Instant::now();
                         ctx.request_repaint();
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if last_poll.elapsed() >= Duration::from_millis(1500) {
                             refresh_snapshot(&worker_paths, &socket_name, &worker_state);
+                            crate::storage::schedule(&worker_paths, &worker_state, &ctx, false);
                             last_poll = Instant::now();
                             ctx.request_repaint();
                         }

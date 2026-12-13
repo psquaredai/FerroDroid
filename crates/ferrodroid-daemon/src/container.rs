@@ -679,6 +679,10 @@ pub struct LinuxContainerBackend {
 }
 
 impl LinuxContainerBackend {
+    pub(crate) fn data_paths(&self) -> &FerroPaths {
+        &self.inner.paths
+    }
+
     pub fn new(paths: FerroPaths) -> Self {
         let host = Arc::new(LinuxHost::new(paths.clone()));
         Self::with_host(paths, host, Timing::default())

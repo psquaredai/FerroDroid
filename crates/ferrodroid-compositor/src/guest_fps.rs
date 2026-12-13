@@ -81,7 +81,7 @@ fn background(pids: &[Option<u32>], focus: usize) -> Scene {
 // SO_PEERCRED gives the PID in the compositor's namespace. Walk to Android
 // init and use its PID in the parent (daemon) namespace, even for nested tests.
 // An unknown or non-container peer must never be guessed from tile order.
-fn init_pid(root: &Path, mut pid: u32) -> Option<u32> {
+pub(crate) fn init_pid(root: &Path, mut pid: u32) -> Option<u32> {
     for _ in 0..12 {
         let status = std::fs::read_to_string(root.join(pid.to_string()).join("status")).ok()?;
         let ns = status.lines().find_map(|l| l.strip_prefix("NSpid:"))?;

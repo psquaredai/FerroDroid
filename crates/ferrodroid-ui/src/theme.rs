@@ -1,17 +1,17 @@
 use egui::{Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, Style, Vec2, Visuals};
 
-pub const BG_CANVAS: Color32 = Color32::from_rgb(14, 15, 18);
-pub const BG_BAR: Color32 = Color32::from_rgb(22, 23, 26);
-pub const BG_CARD: Color32 = Color32::from_rgb(32, 34, 40);
-const BG_SURFACE_BTN: Color32 = Color32::from_rgb(38, 40, 45);
+pub const BG_CANVAS: Color32 = Color32::from_rgb(23, 25, 27);
+pub const BG_BAR: Color32 = Color32::from_rgb(30, 32, 34);
+pub const BG_CARD: Color32 = Color32::from_rgb(37, 39, 42);
+const BG_SURFACE_BTN: Color32 = Color32::from_rgb(49, 52, 56);
 const BG_SURFACE_BTN_HOVER: Color32 = Color32::from_rgb(51, 53, 60);
-pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(61, 64, 72);
+pub const BORDER_HAIRLINE: Color32 = Color32::from_rgb(53, 55, 57);
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(250, 248, 244);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(202, 202, 209);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(159, 161, 172);
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(255, 132, 15);
+pub const ACCENT_AMBER: Color32 = Color32::from_rgb(255, 156, 64);
 pub const ACCENT_AMBER_LIGHT: Color32 = Color32::from_rgb(255, 163, 66);
-pub const STATUS_ONLINE: Color32 = Color32::from_rgb(76, 201, 87);
+pub const STATUS_ONLINE: Color32 = Color32::from_rgb(115, 206, 152);
 pub const STATUS_ECO: Color32 = Color32::from_rgb(248, 174, 58);
 pub const STATUS_DANGER: Color32 = Color32::from_rgb(255, 113, 106);
 
@@ -84,31 +84,47 @@ pub fn apply_launcher_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(12);
 
-    visuals.widgets.inactive.bg_fill = BG_SURFACE_BTN;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_HAIRLINE);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(74, 77, 82));
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(9);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.hovered.bg_fill = BG_SURFACE_BTN_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT_AMBER_LIGHT);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(9);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
 
     visuals.widgets.active.bg_fill = Color32::from_rgb(217, 94, 15);
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_AMBER_LIGHT);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    visuals.widgets.active.corner_radius = CornerRadius::same(9);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(249, 115, 22, 52);
+    visuals.selection.bg_fill = Color32::from_rgb(81, 55, 33);
+    visuals.widgets.inactive.weak_bg_fill = BG_SURFACE_BTN;
+    visuals.widgets.hovered.weak_bg_fill = BG_SURFACE_BTN_HOVER;
+    visuals.widgets.inactive.expansion = 0.;
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(63, 66, 70);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_AMBER);
 
-    visuals.window_corner_radius = CornerRadius::same(16);
+    visuals.window_corner_radius = CornerRadius::same(12);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER_HAIRLINE);
 
     style.visuals = visuals;
     style.spacing.item_spacing = egui::vec2(10.0, 10.0);
-    style.spacing.button_padding = egui::vec2(14.0, 7.0);
-    style.spacing.window_margin = egui::Margin::same(18);
+
+    style.spacing.window_margin = egui::Margin::same(16);
+    style.spacing.interact_size.y = 30.;
+    style.spacing.icon_width = 16.;
+    style.spacing.button_padding = egui::vec2(12., 6.);
+    style.spacing.slider_width = 164.;
+    style
+        .text_styles
+        .insert(egui::TextStyle::Small, FontId::proportional(12.5));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(14.));
+    style
+        .text_styles
+        .insert(egui::TextStyle::Button, FontId::proportional(14.));
     ctx.set_style(style);
 }
 
@@ -175,11 +191,38 @@ pub fn status_pill(ui: &mut egui::Ui, label: &str, color: Color32) {
         });
 }
 
+pub fn dialog(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    body: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new(id))
+        .frame(egui::Frame::window(&ctx.style()).inner_margin(22))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(title).font(bold(22.)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui
+                        .add(egui::Button::new(RichText::new("×").size(21.)).frame(false))
+                        .on_hover_text("Close  ·  Esc")
+                        .clicked();
+                });
+            });
+            ui.separator();
+            body(ui);
+        });
+    close || modal.should_close()
+}
+
 pub fn surface_card(border: Color32, fill: Color32) -> egui::Frame {
     egui::Frame::new()
         .fill(fill)
         .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(14))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(16))
 }
 
@@ -193,7 +236,7 @@ pub fn primary_cta(label: &str) -> egui::Button<'_> {
     )
     .fill(ACCENT_AMBER)
     .stroke(Stroke::new(1.0_f32, ACCENT_AMBER_LIGHT))
-    .corner_radius(CornerRadius::same(10))
+    .corner_radius(CornerRadius::same(7))
 }
 
 /// Smoked glass secondary button.
@@ -201,12 +244,12 @@ pub fn secondary_action(label: &str) -> egui::Button<'_> {
     egui::Button::new(
         RichText::new(label)
             .color(TEXT_PRIMARY)
-            .font(FontId::proportional(12.5))
+            .font(FontId::proportional(14.))
             .strong(),
     )
     .fill(BG_SURFACE_BTN)
     .stroke(Stroke::new(1.0_f32, BORDER_HAIRLINE))
-    .corner_radius(CornerRadius::same(9))
+    .corner_radius(CornerRadius::same(6))
 }
 
 /// Restrained crimson danger button.
@@ -217,27 +260,12 @@ pub fn danger_action(label: &str) -> egui::Button<'_> {
             .font(FontId::proportional(12.5))
             .strong(),
     )
-    .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 44))
+    .fill(Color32::from_rgb(83, 39, 39))
     .stroke(Stroke::new(
         1.0_f32,
         Color32::from_rgba_unmultiplied(239, 68, 68, 150),
     ))
-    .corner_radius(CornerRadius::same(9))
-}
-
-/// Centered cover-crop UV so 16:9 / 16:10 artwork fills any card aspect cleanly without distortion.
-pub fn cover_uv(tex_size: egui::Vec2, rect_size: egui::Vec2) -> egui::Rect {
-    let tex_aspect = tex_size.x / tex_size.y.max(1.0);
-    let rect_aspect = rect_size.x / rect_size.y.max(1.0);
-    if rect_aspect > tex_aspect {
-        let visible_h = tex_aspect / rect_aspect;
-        let pad = (1.0 - visible_h) * 0.5;
-        egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
-    } else {
-        let visible_w = rect_aspect / tex_aspect;
-        let pad = (1.0 - visible_w) * 0.5;
-        egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
-    }
+    .corner_radius(CornerRadius::same(6))
 }
 
 /// Single-line text with ellipsis, placed at the left edge and vertical center.
@@ -255,17 +283,6 @@ pub fn text(
     let r = egui::Align2::LEFT_CENTER.anchor_size(at, g.size());
     p.galley(r.min, g, color);
     r
-}
-
-pub fn fade(p: &egui::Painter, rect: Rect, vertical: bool, start: Color32, end: Color32) {
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(rect.left_top(), start);
-    mesh.colored_vertex(rect.right_top(), if vertical { start } else { end });
-    mesh.colored_vertex(rect.right_bottom(), end);
-    mesh.colored_vertex(rect.left_bottom(), if vertical { end } else { start });
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    p.add(mesh);
 }
 
 pub fn check(p: &egui::Painter, center: Pos2, size: f32, checked: bool) {

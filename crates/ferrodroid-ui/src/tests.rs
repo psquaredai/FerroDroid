@@ -153,7 +153,7 @@ fn home_clicks_persist_selection_and_dispatch_only_checked_guests() {
         state: Arc::new(Mutex::new(snap.clone())),
         paths: FerroPaths::from_root(root.clone(), root.join("runtime")),
     };
-    let mut app = FerroDroidApp::with_bridge(UiAssets::load(&ctx), bridge);
+    let mut app = FerroDroidApp::with_bridge(Previews::new(&ctx), bridge);
     let frame = |app: &mut FerroDroidApp, events: Vec<Event>| {
         let input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1586., 992.))),
@@ -182,19 +182,6 @@ fn home_clicks_persist_selection_and_dispatch_only_checked_guests() {
     frame(&mut app, vec![]);
     frame(&mut app, vec![]);
     assert_eq!(app.groups.selected.len(), 4);
-    click(&mut app, pos2(125., 550.));
-    assert_eq!(app.groups.selected.len(), 3);
-    assert_eq!(app.groups.visible().len(), 4);
-    click(&mut app, pos2(160., 320.));
-    let UiAction::StartInstances { ids, .. } = rx.try_recv().unwrap() else {
-        panic!("expected a launch")
-    };
-    assert_eq!(ids, ["guest-2", "guest-3", "guest-4"]);
-    assert_eq!(Groups::load(&root).unwrap().unwrap(), app.groups);
-    click(&mut app, pos2(350., 320.));
-    let form = app.editor.as_mut().expect("group editor open");
-    form.name = "Evening run".into();
-    assert_eq!(form.members.len(), 3);
     // Find actual egui labels to include popup and modal interactions in the smoke test.
     let click_label = |app: &mut FerroDroidApp, label: &str| {
         let output = frame(app, vec![]);
@@ -211,29 +198,52 @@ fn home_clicks_persist_selection_and_dispatch_only_checked_guests() {
             .unwrap_or_else(|| panic!("missing widget {label}"));
         click(app, pos);
     };
+    click_label(&mut app, "guest-1");
+    assert_eq!(app.groups.selected.len(), 3);
+    assert_eq!(app.groups.visible().len(), 4);
+    click_label(&mut app, "Launch 3");
+    let UiAction::StartInstances { ids, .. } = rx.try_recv().unwrap() else {
+        panic!("expected a launch")
+    };
+    assert_eq!(ids, ["guest-2", "guest-3", "guest-4"]);
+    assert_eq!(Groups::load(&root).unwrap().unwrap(), app.groups);
+    click_label(&mut app, "Save group");
+    let form = app.editor.as_mut().expect("group editor open");
+    form.name = "Evening run".into();
+    assert_eq!(form.members.len(), 3);
     click_label(&mut app, "Save group");
     assert!(app.editor.is_none());
     assert_eq!(app.groups.active.as_deref(), Some("Evening run"));
     assert_eq!(Groups::load(&root).unwrap().unwrap(), app.groups);
     frame(&mut app, vec![]);
-    click(&mut app, pos2(125., 190.));
+    click_label(&mut app, "Evening run");
     click_label(&mut app, "Select first 2");
     assert_eq!(app.groups.selected.len(), 2);
-    click(&mut app, pos2(125., 190.));
     click_label(&mut app, "Evening run");
     assert_eq!(app.groups.selected.len(), 3);
-    click(&mut app, pos2(372., 738.));
+    let output = frame(&mut app, vec![]);
+    let row = output
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "guest-2" => {
+                Some(t.pos.y + t.galley.size().y / 2.)
+            }
+            _ => None,
+        })
+        .unwrap();
+    click(&mut app, pos2(1586. - 55. * 1.16, row));
     click_label(&mut app, "Launch");
     let UiAction::StartInstances { ids, .. } = rx.try_recv().unwrap() else {
         panic!("expected a single launch")
     };
     assert_eq!(ids, ["guest-2"]);
     assert_eq!(app.groups.selected.len(), 3);
-    click(&mut app, pos2(1480., 454.));
+    click_label(&mut app, "All instances");
     assert_eq!(app.tab, NavTab::Instances);
-    click(&mut app, pos2(345., 30.));
+    click_label(&mut app, "Evening run");
     assert_eq!(app.tab, NavTab::Home);
-    click(&mut app, pos2(1470., 850.));
+    click_label(&mut app, "Manage");
     assert_eq!(app.tab, NavTab::Templates);
     assert!(rx.try_recv().is_err());
     std::fs::remove_dir_all(root).unwrap();
@@ -297,7 +307,7 @@ impl Harness {
             state: Arc::new(Mutex::new(sample())),
             paths: FerroPaths::from_root(root.clone(), root.join("runtime")),
         };
-        let app = FerroDroidApp::with_bridge(UiAssets::load(&ctx), bridge);
+        let app = FerroDroidApp::with_bridge(Previews::new(&ctx), bridge);
         Self { ctx, app, rx, size }
     }
 
@@ -502,7 +512,7 @@ fn long_alerts_and_refusals_scroll_and_keep_main_controls_reachable() {
     assert_eq!(title.len(), 1, "{labels:?}");
     assert!(title[0].y < 200., "{title:?}");
     assert_eq!(find(&labels, "1 more guest needs attention.").len(), 1);
-    // The hero action between the scrolling notices is visible and works.
+    // The group action between the scrolling notices is visible and works.
     let manage = find(&labels, "Manage guests");
     assert_eq!(manage.len(), 1, "{labels:?}");
     ui.click(&snap, manage[0]);
@@ -515,4 +525,103 @@ fn long_alerts_and_refusals_scroll_and_keep_main_controls_reachable() {
     ui.click(&snap, dismiss[0]);
     let labels = ui.frame(&snap, vec![]);
     assert!(!labels.iter().any(|(t, ..)| t == &refusal));
+}
+
+#[test]
+fn preview_toggle_and_selection_are_independent_at_minimum_size() {
+    let mut ui = Harness::new(vec2(880., 580.));
+    let snap = sample();
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    let selected = ui.app.groups.selected.clone();
+    for label in [
+        "Live previews",
+        "Launch 4",
+        "Save group",
+        "RAM",
+        "Profile disk",
+        "Disk usage",
+        "Refresh",
+        "Resolution",
+        "guest-4",
+    ] {
+        assert_eq!(find(&labels, label).len(), 1, "{label}");
+    }
+    let toggle = find(&labels, "Live previews")[0];
+    ui.click(&snap, toggle);
+    let compact = ui.frame(&snap, vec![]);
+    assert!(!ui.app.previews.enabled);
+    assert!(find(&compact, "Preview").is_empty());
+    assert_eq!(ui.app.groups.selected, selected);
+    ui.click(&snap, toggle);
+    assert!(ui.app.previews.enabled);
+    assert!(ui.rx.try_recv().is_err());
+}
+
+#[test]
+fn unchanged_settings_preserve_custom_limits_and_arm_properties() {
+    let mut ui = Harness::new(vec2(880., 580.));
+    let mut snap = sample();
+    let cfg = &mut snap.instances[0];
+    cfg.resources.memory_max_mb = 4120;
+    cfg.resources.memory_high_mb = 1248;
+    cfg.resources.cpu_quota_percent = 225;
+    cfg.extra_props.clear();
+    ui.app.editing_instance = Some(cfg.clone());
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Save changes")[0]);
+    let UiAction::SaveInstanceConfig(updated) = ui.rx.try_recv().unwrap() else {
+        panic!("expected instance settings")
+    };
+    assert_eq!(
+        serde_json::to_value(updated).unwrap(),
+        serde_json::to_value(&snap.instances[0]).unwrap()
+    );
+}
+
+#[test]
+fn capture_defaults_to_a_stopped_standalone_source() {
+    let mut ui = Harness::new(vec2(880., 580.));
+    let mut snap = sample();
+    snap.instances[1].data_template = None;
+    snap.instances[2].data_template = None;
+    snap.live_status
+        .insert("guest-2".into(), running("guest-2"));
+    ui.app.capture_from(&snap, None);
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, *find(&labels, "Capture template").last().unwrap());
+    let UiAction::CaptureTemplate {
+        source_instance,
+        name,
+        overwrite,
+        ..
+    } = ui.rx.try_recv().unwrap()
+    else {
+        panic!("expected template capture")
+    };
+    assert_eq!(source_instance, "guest-3");
+    assert_eq!(name, "guest-3-base");
+    assert!(!overwrite);
+}
+
+#[test]
+fn conflicting_batch_cannot_be_submitted() {
+    let mut ui = Harness::new(vec2(880., 580.));
+    let mut snap = sample();
+    snap.instances.remove(0);
+    ui.app.create_form = CreateFormState {
+        base_name: "guest".into(),
+        count: 4,
+        open: true,
+        ..Default::default()
+    };
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Create 4 instances")[0]);
+    assert!(ui.app.create_form.open);
+    assert!(ui.rx.try_recv().is_err());
+    ui.click(&snap, find(&labels, "Cancel")[0]);
+    assert!(!ui.app.create_form.open);
 }

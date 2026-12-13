@@ -187,3 +187,30 @@ mod tests {
         assert!(socket_path(Some(Path::new("/run/user/1")), "..").is_err());
     }
 }
+
+/// Versioned, local-only thumbnail stream. One connection yields at most MAX
+/// records: little-endian Android init PID followed by tightly packed RGBA8.
+pub mod preview {
+    pub const WIDTH: usize = 192;
+    pub const HEIGHT: usize = 108;
+    pub const BYTES: usize = WIDTH * HEIGHT * 4;
+    pub const MAX: usize = 16;
+
+    pub fn path(display: &std::path::Path) -> std::path::PathBuf {
+        // ListeningSocket replaces the extension when creating its lockfile.
+        let mut name = std::ffi::OsString::from("thumb-v1-");
+        name.push(display.file_name().unwrap_or_default());
+        display.with_file_name(name)
+    }
+}
+
+#[test]
+fn thumbnail_listener_has_its_own_lockfile() {
+    for name in ["ferrodroid-0", "example.test"] {
+        let display = Path::new("/run/user/1000").join(name);
+        assert_ne!(
+            display.with_extension("lock"),
+            preview::path(&display).with_extension("lock")
+        );
+    }
+}

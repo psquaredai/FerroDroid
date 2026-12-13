@@ -134,6 +134,7 @@ pub fn response_kind(resp: &DaemonResponse) -> &'static str {
         DaemonResponse::Doctor { .. } => "doctor",
         DaemonResponse::InstanceStatus { .. } => "instance_status",
         DaemonResponse::InstanceList { .. } => "instance_list",
+        DaemonResponse::DiskUsage { .. } => "disk_usage",
         DaemonResponse::ExecOutput { .. } => "exec_output",
         DaemonResponse::Ok { .. } => "ok",
         DaemonResponse::Error { .. } => "error",
