@@ -238,3 +238,41 @@ fn home_clicks_persist_selection_and_dispatch_only_checked_guests() {
     assert!(rx.try_recv().is_err());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn partial_freeze_warns_and_keeps_resume_available() {
+    use ferrodroid_core::backend::{LimitReadback, ResourceCoverage};
+    let mut snap = sample();
+    let mut guest = running("guest-1");
+    guest.state = InstanceState::Frozen;
+    guest.metrics.coverage = Some(Box::new(ResourceCoverage {
+        guest_processes: 3,
+        in_instance_cgroup: 2,
+        partially_frozen: true,
+        limits: Some(LimitReadback {
+            cpu_quota_percent: Some(200),
+            memory_max_mb: Some(4096),
+            pids_current: Some(7500),
+            pids_max: Some(8192),
+            ..Default::default()
+        }),
+        warnings: vec!["One process is outside.".into()],
+        ..Default::default()
+    }));
+    snap.live_status.insert(guest.id.clone(), guest);
+    assert_eq!(super::home::status(&snap, "guest-1").0, "Partial freeze");
+    assert_eq!(
+        super::library::control_label(&snap, "guest-1"),
+        Some("Resume")
+    );
+    let details = super::home::resource_details(&snap, "guest-1");
+    for expected in [
+        "2 of 3",
+        "CPU 200%",
+        "RAM 4096 MiB",
+        "7500/8192 tasks",
+        "One process is outside.",
+    ] {
+        assert!(details.contains(expected), "{details}");
+    }
+}

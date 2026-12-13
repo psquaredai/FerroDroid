@@ -165,11 +165,19 @@ A separate eight-guest check used **16.15 GiB** of allocated storage including A
 
 - **Shutdown and recovery.** Stop all instances before restarting the daemon. If the engine restarts with a guest still active, follow the [recovery steps](#recovering-after-an-engine-restart).
 - **Host networking.** After the last guest stops, the daemon tries to release the network resources it created. Ownership tracking lasts for one daemon session. Crashes, unknown bridge ports or failed cleanup can leave resources behind. Other services may rely on forwarding. Firewall setup needs the iptables comment extension.
-- **Resource controls.** Some Android processes run outside the instance cgroup. Per-instance CPU counters can underreport work, and limits or freeze may cover only part of a guest.
+- **Resource controls.** Older builds let Android processes leave the instance cgroup. A crash loop created tens of thousands of Android crash handlers on one host. The new containment checks still need real Android testing. Start with one disposable guest and [watch its task count](#monitoring-guest-resources).
 - **Display and audio.** Guest-side Eco pacing depends on the Android build. After a compositor crash, a frame cap may persist until the guest restarts. Audio focus depends on stream order. Without a usable host audio socket, Android starts with silent audio.
 - **Host access.** Keep the data directory private. Anyone with daemon access can start containers and run commands as root inside them. Use only trusted images. Avoid changing storage from a second mount namespace while guests are active.
 
 See the [roadmap](ROADMAP.md) for alpha blockers, playtests and planned features.
+
+### Monitoring guest resources
+
+The engine gives each new guest a cgroup namespace and a provisional limit of **8,192 tasks**, including threads. Startup requires the task limit and any configured hard memory limit to match the kernel's values. CPU quota and soft memory limit mismatches produce warnings. The task budget applies to one guest. Several guests can still exhaust host resources.
+
+Hover over a guest card or instance row to see its limits, current tasks and any warnings. The launcher warns at 90% of the task budget. If the count keeps climbing, save progress and stop the guest normally. Check the engine version if the details are missing. Rebuilding the project leaves an installed service unchanged.
+
+The CLI reports these values under `metrics.coverage` in `ferrodroid instance status guest-1`. When `cgroup_complete` is false, cgroup CPU time and limits may miss some processes. A partial RAM reading is marked with an asterisk. Freeze requires a complete membership check. If the launcher shows **Partial freeze**, use **Resume** and review the warnings before continuing.
 
 ### Recovering after an engine restart
 

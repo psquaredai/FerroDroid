@@ -488,7 +488,20 @@ impl FerroDroidApp {
                         .live_status
                         .get(id)
                         .filter(|a| a.state != InstanceState::Stopped)
-                        .map(|a| format_ram_compact(a.metrics.memory_current_bytes / (1024 * 1024)))
+                        .map(|a| {
+                            let ram =
+                                format_ram_compact(a.metrics.memory_current_bytes / (1024 * 1024));
+                            match a.metrics.coverage.as_ref() {
+                                Some(c)
+                                    if c.memory_source
+                                        == ferrodroid_core::backend::MemorySource::Unavailable =>
+                                {
+                                    "—".into()
+                                }
+                                Some(c) if !c.memory_complete => format!("{ram}*"),
+                                _ => ram,
+                            }
+                        })
                         .unwrap_or_else(|| "—".into());
                     text(
                         p,
@@ -502,8 +515,10 @@ impl FerroDroidApp {
                         self.toggle(id);
                     }
                     resp.on_hover_text(format!(
-                        "{id}  ·  {} × {}",
-                        inst.display.width, inst.display.height
+                        "{id}  ·  {} × {}{}",
+                        inst.display.width,
+                        inst.display.height,
+                        crate::home::resource_details(snap, id)
                     ));
                     if let Some(label) = control_label(snap, id) {
                         let button = Rect::from_center_size(

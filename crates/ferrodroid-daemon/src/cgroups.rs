@@ -2,12 +2,15 @@ use anyhow::{Context, Result, bail};
 use ferrodroid_core::ResourceLimits;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
+
+pub mod coverage;
+
+use coverage::LimitFiles;
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const FERRO_SLICE: &str = "ferrodroid";
@@ -33,6 +36,11 @@ impl InstanceCgroup {
         }
     }
 
+    /// The instance cgroup as `/proc/<pid>/cgroup` shows it, e.g. `/ferrodroid/<id>`.
+    pub fn proc_path(instance_id: &str) -> String {
+        format!("/{FERRO_SLICE}/{instance_id}")
+    }
+
     fn slice_dir(&self) -> &Path {
         self.path.parent().unwrap_or(&self.path)
     }
@@ -42,52 +50,72 @@ impl InstanceCgroup {
         self.path.join("cgroup.procs")
     }
 
-    /// Creates `/sys/fs/cgroup/ferrodroid/<instance_id>`, enables cpu/memory controllers on the
-    /// parent slice, and applies the instance's configured resource limits.
+    /// Creates `/sys/fs/cgroup/ferrodroid/<instance_id>`, enables the cpu, memory and pids
+    /// controllers on the parent slice and applies the instance's limits. Fails unless the
+    /// task budget and the configured `memory.max` read back as written: a guest never boots
+    /// without them.
     pub fn create_and_configure(&self, limits: &ResourceLimits) -> Result<()> {
         let slice_dir = self.slice_dir().to_path_buf();
         fs::create_dir_all(&slice_dir)
             .with_context(|| format!("failed to create cgroup slice {}", slice_dir.display()))?;
 
-        // Enable controllers in parent slice (best-effort if already enabled or restricted).
+        // One controller per write, so a missing cpu controller cannot keep pids or memory
+        // from being enabled. Already active controllers accept the write again.
         let subtree_ctl = slice_dir.join("cgroup.subtree_control");
-        if let Err(err) = fs::write(&subtree_ctl, "+cpu +memory +pids") {
-            debug!(%err, "could not write cgroup.subtree_control on slice (may already be active)");
+        for controller in ["+cpu", "+memory", "+pids"] {
+            if let Err(err) = fs::write(&subtree_ctl, controller) {
+                debug!(%err, controller, "could not enable controller on the ferrodroid slice");
+            }
         }
 
         fs::create_dir_all(&self.path)
             .with_context(|| format!("failed to create instance cgroup {}", self.path.display()))?;
 
         self.apply_limits(limits)?;
+        let violations = coverage::containment_violations(limits, &self.read_limit_files());
+        if !violations.is_empty() {
+            bail!(
+                "refusing to boot without resource containment in {}: {}. Check that the memory and pids controllers are enabled in {}",
+                self.path.display(),
+                violations.join("; "),
+                subtree_ctl.display()
+            );
+        }
         Ok(())
     }
 
+    /// Writes every limit explicitly (`max` when unlimited, so a reused cgroup keeps no stale
+    /// value), then reads them back. Failures are logged and show up in status as mismatches;
+    /// they do not stop the guest from starting.
     pub fn apply_limits(&self, limits: &ResourceLimits) -> Result<()> {
-        if limits.memory_high_mb > 0 {
-            let bytes = limits.memory_high_mb.saturating_mul(1024 * 1024);
-            if let Err(err) = fs::write(self.path.join("memory.high"), bytes.to_string()) {
-                warn!(%err, "failed to set memory.high");
+        let wanted = LimitFiles::expected(limits);
+        for (file, value) in [
+            ("pids.max", &wanted.pids_max),
+            ("memory.high", &wanted.memory_high),
+            ("memory.max", &wanted.memory_max),
+            ("cpu.max", &wanted.cpu_max),
+        ] {
+            let Some(value) = value else { continue };
+            if let Err(err) = fs::write(self.path.join(file), value) {
+                warn!(%err, cgroup = %self.path.display(), "failed to set {file}");
             }
         }
-
-        if limits.memory_max_mb > 0 {
-            let bytes = limits.memory_max_mb.saturating_mul(1024 * 1024);
-            if let Err(err) = fs::write(self.path.join("memory.max"), bytes.to_string()) {
-                warn!(%err, "failed to set memory.max");
-            }
+        for mismatch in coverage::check_limits(limits, &self.read_limit_files()).mismatches {
+            warn!(cgroup = %self.path.display(), "resource limit readback: {mismatch}");
         }
-
-        if limits.cpu_quota_percent > 0 {
-            // Period = 100_000 usec (100ms). 200% = 200_000 usec per 100_000 usec period.
-            let period_usec: u64 = 100_000;
-            let quota_usec: u64 = (limits.cpu_quota_percent as u64) * 1_000;
-            let spec = format!("{quota_usec} {period_usec}");
-            if let Err(err) = fs::write(self.path.join("cpu.max"), spec) {
-                warn!(%err, "failed to set cpu.max");
-            }
-        }
-
         Ok(())
+    }
+
+    /// Current `cpu.max`, `memory.high`, `memory.max` and `pids.max` contents.
+    pub fn read_limit_files(&self) -> LimitFiles {
+        let read = |file: &str| fs::read_to_string(self.path.join(file)).ok();
+        LimitFiles {
+            cpu_max: read("cpu.max"),
+            memory_high: read("memory.high"),
+            memory_max: read("memory.max"),
+            pids_max: read("pids.max"),
+            pids_current: read("pids.current"),
+        }
     }
 
     /// Instant 0% CPU suspend via cgroup v2 freezer. The kernel completes the transition
@@ -121,11 +149,10 @@ impl InstanceCgroup {
         parse_cgroup_events(&events).populated
     }
 
-    pub fn read_memory_current_bytes(&self) -> u64 {
+    pub fn read_memory_current_bytes(&self) -> Option<u64> {
         fs::read_to_string(self.path.join("memory.current"))
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0)
     }
 
     pub fn read_cpu_usage_usec(&self) -> u64 {
@@ -164,6 +191,37 @@ impl InstanceCgroup {
             Err(err) => Err(err)
                 .with_context(|| format!("failed to write cgroup.kill in {}", self.path.display())),
         }
+    }
+
+    /// Every PID in the instance cgroup and its children, or `None` when the cgroup cannot be
+    /// listed completely. Child cgroups removed during the walk are skipped.
+    pub fn list_pids(&self) -> Option<Vec<u32>> {
+        let mut pids = Vec::new();
+        let mut stack = vec![self.path.clone()];
+        while let Some(dir) = stack.pop() {
+            let is_root = dir == self.path;
+            match fs::read_to_string(dir.join("cgroup.procs")) {
+                Ok(procs) => {
+                    for line in procs.lines() {
+                        pids.push(line.trim().parse::<u32>().ok()?);
+                    }
+                }
+                Err(err) if !is_root && err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(err) if !is_root && err.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            };
+            for entry in entries {
+                let entry = entry.ok()?;
+                if entry.file_type().ok()?.is_dir() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        Some(pids)
     }
 
     fn collect_pids(&self) -> Vec<u32> {
@@ -256,77 +314,6 @@ pub fn parse_cgroup_events(text: &str) -> CgroupEvents {
     events
 }
 
-/// Aggregated Proportional Set Size of every process found in one PID namespace.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct NamespacePss {
-    pub pss_kb: u64,
-    /// Processes whose `smaps_rollup` contributed to `pss_kb`.
-    pub sampled: u32,
-    /// Processes that matched the namespace but exited (or became unreadable) mid-scan.
-    pub vanished: u32,
-}
-
-impl NamespacePss {
-    /// PSS in bytes when the scan produced a usable value, otherwise `fallback()`
-    /// (normally the cgroup's `memory.current`).
-    pub fn bytes_or_else(sample: Option<&Self>, fallback: impl FnOnce() -> u64) -> u64 {
-        match sample {
-            Some(s) if s.pss_kb > 0 => s.pss_kb.saturating_mul(1024),
-            _ => fallback(),
-        }
-    }
-}
-
-/// Computes PSS for several container PID namespaces in a single pass over `proc_root`.
-///
-/// PSS divides shared library / OverlayFS pages fairly across instances and also follows
-/// processes that Android `init` migrated into other cgroups. Processes that exit while the
-/// scan runs are skipped and counted in `vanished`; a namespace without any readable
-/// process is simply absent or zero so callers can fall back to `memory.current`.
-pub fn sample_namespace_pss(
-    proc_root: &Path,
-    namespaces: &[PathBuf],
-) -> HashMap<PathBuf, NamespacePss> {
-    let mut totals: HashMap<PathBuf, NamespacePss> = HashMap::new();
-    if namespaces.is_empty() {
-        return totals;
-    }
-    let wanted: HashSet<&Path> = namespaces.iter().map(PathBuf::as_path).collect();
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return totals;
-    };
-
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str() else {
-            continue;
-        };
-        if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let pid_dir = entry.path();
-        let Ok(ns) = fs::read_link(pid_dir.join("ns/pid")) else {
-            continue;
-        };
-        if !wanted.contains(ns.as_path()) {
-            continue;
-        }
-        let slot = totals.entry(ns).or_default();
-        match fs::read_to_string(pid_dir.join("smaps_rollup"))
-            .ok()
-            .as_deref()
-            .and_then(parse_pss_kb)
-        {
-            Some(kb) => {
-                slot.pss_kb = slot.pss_kb.saturating_add(kb);
-                slot.sampled += 1;
-            }
-            None => slot.vanished += 1,
-        }
-    }
-    totals
-}
-
 /// True while any process under `proc_root` still belongs to the PID namespace `ns`.
 pub fn namespace_has_processes(proc_root: &Path, ns: &Path) -> bool {
     let Ok(entries) = fs::read_dir(proc_root) else {
@@ -381,20 +368,10 @@ mod tests {
         dir
     }
 
-    fn fake_proc(root: &Path, pid: &str, ns: &str, pss_kb: Option<u64>) {
+    fn fake_proc(root: &Path, pid: &str, ns: &str) {
         let dir = root.join(pid);
         fs::create_dir_all(dir.join("ns")).unwrap();
         symlink(ns, dir.join("ns/pid")).unwrap();
-        if let Some(kb) = pss_kb {
-            fs::write(
-                dir.join("smaps_rollup"),
-                format!(
-                    "00400000-7ffd [rollup]\nRss:  {}\nPss:  {kb} kB\nPss_Anon: 1 kB\n",
-                    kb * 2
-                ),
-            )
-            .unwrap();
-        }
     }
 
     #[test]
@@ -405,41 +382,114 @@ mod tests {
     }
 
     #[test]
-    fn samples_several_namespaces_in_one_scan_and_tolerates_exits() {
-        let root = temp_dir("pss");
-        fake_proc(&root, "100", "pid:[1]", Some(1000));
-        fake_proc(&root, "101", "pid:[1]", Some(500));
-        fake_proc(&root, "102", "pid:[1]", None); // exited between readlink and smaps read
-        fake_proc(&root, "200", "pid:[2]", Some(42));
-        fake_proc(&root, "300", "pid:[3]", Some(9999)); // not requested
+    fn finds_live_namespaces() {
+        let root = temp_dir("ns");
+        fake_proc(&root, "100", "pid:[1]");
         fs::create_dir_all(root.join("self")).unwrap();
+        assert!(namespace_has_processes(&root, Path::new("pid:[1]")));
+        assert!(!namespace_has_processes(&root, Path::new("pid:[9]")));
+        assert!(!namespace_has_processes(
+            &root.join("missing"),
+            Path::new("pid:[1]")
+        ));
+        let _ = fs::remove_dir_all(&root);
+    }
 
-        let a = PathBuf::from("pid:[1]");
-        let b = PathBuf::from("pid:[2]");
-        let gone = PathBuf::from("pid:[9]");
-        let totals = sample_namespace_pss(&root, &[a.clone(), b.clone(), gone.clone()]);
-
+    #[test]
+    fn applies_limits_explicitly_and_reads_them_back() {
+        let root = temp_dir("limits");
+        let cg = InstanceCgroup::under_root(&root, "inst-l");
+        let limits = ResourceLimits::default();
+        cg.create_and_configure(&limits).unwrap();
         assert_eq!(
-            totals.get(&a),
-            Some(&NamespacePss {
-                pss_kb: 1500,
-                sampled: 2,
-                vanished: 1
-            })
+            fs::read_to_string(cg.path.join("cpu.max")).unwrap(),
+            "200000 100000"
         );
-        assert_eq!(totals.get(&b).map(|s| s.pss_kb), Some(42));
-        assert!(!totals.contains_key(&gone));
-        assert!(!totals.contains_key(Path::new("pid:[3]")));
-
         assert_eq!(
-            NamespacePss::bytes_or_else(totals.get(&a), || 7),
-            1500 * 1024
+            fs::read_to_string(cg.path.join("pids.max")).unwrap(),
+            "8192"
         );
-        assert_eq!(NamespacePss::bytes_or_else(totals.get(&gone), || 7), 7);
-        assert!(namespace_has_processes(&root, &a));
-        assert!(!namespace_has_processes(&root, &gone));
-        assert!(sample_namespace_pss(&root, &[]).is_empty());
-        assert!(sample_namespace_pss(&root.join("missing"), &[a]).is_empty());
+        let readback = coverage::check_limits(&limits, &cg.read_limit_files());
+        assert!(readback.mismatches.is_empty(), "{:?}", readback.mismatches);
+
+        // A later unlimited start must not keep the earlier values.
+        let unlimited = ResourceLimits {
+            memory_high_mb: 0,
+            memory_max_mb: 0,
+            cpu_quota_percent: 0,
+            low_ram_mode: false,
+        };
+        cg.apply_limits(&unlimited).unwrap();
+        assert_eq!(
+            fs::read_to_string(cg.path.join("memory.max")).unwrap(),
+            "max"
+        );
+        assert!(
+            coverage::check_limits(&unlimited, &cg.read_limit_files())
+                .mismatches
+                .is_empty()
+        );
+
+        // A write the kernel refuses shows up as a readback mismatch, not as success.
+        if !nix::unistd::geteuid().is_root() {
+            use std::os::unix::fs::PermissionsExt;
+            let cpu_max = cg.path.join("cpu.max");
+            fs::set_permissions(&cpu_max, fs::Permissions::from_mode(0o444)).unwrap();
+            cg.apply_limits(&limits).unwrap();
+            let readback = coverage::check_limits(&limits, &cg.read_limit_files());
+            assert_eq!(readback.cpu_quota_percent, None);
+            assert_eq!(readback.mismatches.len(), 1, "{:?}", readback.mismatches);
+            assert!(readback.mismatches[0].starts_with("cpu.max allows unlimited"));
+            fs::set_permissions(&cpu_max, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_to_configure_a_guest_without_task_or_memory_limits() {
+        if nix::unistd::geteuid().is_root() {
+            return; // Root ignores the read-only mode that simulates a refused write.
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("contain");
+        let limits = ResourceLimits::default();
+        for (file, stale) in [("pids.max", "max\n"), ("memory.max", "max\n")] {
+            let cg = InstanceCgroup::under_root(&root, "inst-c");
+            let _ = fs::remove_dir_all(&cg.path);
+            fs::create_dir_all(&cg.path).unwrap();
+            let path = cg.path.join(file);
+            fs::write(&path, stale).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+            let err = format!("{:#}", cg.create_and_configure(&limits).unwrap_err());
+            assert!(err.contains("refusing to boot"), "{err}");
+            assert!(err.contains(&format!("{file} must be")), "{err}");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        // A missing interface file (controller not enabled) is refused as well.
+        let cg = InstanceCgroup::under_root(&root, "inst-d");
+        fs::create_dir_all(cg.path.join("pids.max")).unwrap();
+        let err = format!("{:#}", cg.create_and_configure(&limits).unwrap_err());
+        assert!(
+            err.contains("pids.max must be 8192, but it could not be read"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lists_cgroup_pids_including_children() {
+        let root = temp_dir("pids");
+        let cg = InstanceCgroup::under_root(&root, "inst-p");
+        assert_eq!(cg.list_pids(), None, "missing cgroup cannot be listed");
+        fs::create_dir_all(cg.path.join("uid_0/pid_1")).unwrap();
+        fs::write(cg.path.join("cgroup.procs"), "10\n11\n").unwrap();
+        fs::write(cg.path.join("uid_0/cgroup.procs"), "").unwrap();
+        fs::write(cg.path.join("uid_0/pid_1/cgroup.procs"), "12\n").unwrap();
+        let mut pids = cg.list_pids().unwrap();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![10, 11, 12]);
+        fs::write(cg.path.join("uid_0/cgroup.procs"), "junk\n").unwrap();
+        assert_eq!(cg.list_pids(), None);
         let _ = fs::remove_dir_all(&root);
     }
 

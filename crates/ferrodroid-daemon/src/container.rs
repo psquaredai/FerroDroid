@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
+use ferrodroid_core::backend::MemorySource;
 use ferrodroid_core::{
     BackendKind, EmulatorBackend, FerroPaths, InstanceConfig, InstanceMetrics, InstanceState,
     InstanceStatus, ResourceLimits, validation,
@@ -25,7 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-use crate::cgroups::{self, InstanceCgroup, NamespacePss};
+use crate::cgroups::coverage::{self, GuestSample, GuestTarget, LimitFiles, ScanDepth};
+use crate::cgroups::{self, InstanceCgroup};
 use crate::recovery::{self, Evidence, Leftover, OwnershipRecord, RecordStore};
 use crate::{binderfs, net, overlayfs, props};
 
@@ -192,8 +194,14 @@ trait ContainerHost: Send + Sync + 'static {
     fn is_alive(&self, process: &ProcIdentity) -> bool;
     fn signal(&self, process: &ProcIdentity, signal: Signal) -> Result<()>;
     fn namespace_busy(&self, namespace: &Path) -> bool;
-    fn sample_pss(&self, namespaces: &[PathBuf]) -> HashMap<PathBuf, NamespacePss>;
-    fn memory_current_bytes(&self, instance_id: &str) -> u64;
+    /// One pass over `/proc` for every running guest: PSS, CPU time and cgroup membership.
+    fn sample_guests(&self, targets: &[GuestTarget]) -> HashMap<PathBuf, GuestSample>;
+    /// Cheap membership check of one guest around a freeze. Also lists the instance cgroup,
+    /// so a process that does not belong to the guest is never frozen along with it.
+    fn scan_membership(&self, instance_id: &str, namespace: &Path) -> GuestSample;
+    /// Limit files of the instance cgroup as the kernel reports them.
+    fn read_limits(&self, instance_id: &str) -> LimitFiles;
+    fn memory_current_bytes(&self, instance_id: &str) -> Option<u64>;
     fn cpu_usage_usec(&self, instance_id: &str) -> u64;
     /// What remains on the host of a guest this daemon does not own: the recorded `init`,
     /// a populated cgroup and mounts below `instance_runtime_dir`. Must not change anything.
@@ -340,11 +348,30 @@ impl ContainerHost for LinuxHost {
         cgroups::namespace_has_processes(&self.proc_root, namespace)
     }
 
-    fn sample_pss(&self, namespaces: &[PathBuf]) -> HashMap<PathBuf, NamespacePss> {
-        cgroups::sample_namespace_pss(&self.proc_root, namespaces)
+    fn sample_guests(&self, targets: &[GuestTarget]) -> HashMap<PathBuf, GuestSample> {
+        coverage::scan_guests(&self.proc_root, targets, ScanDepth::Full, clock_ticks())
     }
 
-    fn memory_current_bytes(&self, instance_id: &str) -> u64 {
+    fn scan_membership(&self, instance_id: &str, namespace: &Path) -> GuestSample {
+        let pids = InstanceCgroup::for_instance(instance_id).list_pids();
+        let target = GuestTarget {
+            namespace: namespace.to_path_buf(),
+            cgroup: InstanceCgroup::proc_path(instance_id),
+        };
+        let mut sample =
+            coverage::scan_guests(&self.proc_root, &[target], ScanDepth::Membership, 1)
+                .remove(namespace)
+                .unwrap_or_default();
+        sample.foreign_in_cgroup =
+            pids.map(|pids| coverage::count_foreign(&self.proc_root, namespace, &pids));
+        sample
+    }
+
+    fn read_limits(&self, instance_id: &str) -> LimitFiles {
+        InstanceCgroup::for_instance(instance_id).read_limit_files()
+    }
+
+    fn memory_current_bytes(&self, instance_id: &str) -> Option<u64> {
         InstanceCgroup::for_instance(instance_id).read_memory_current_bytes()
     }
 
@@ -374,19 +401,15 @@ impl ContainerHost for LinuxHost {
         let proc_root = self.proc_root.clone();
         let instance = instance_id.to_string();
         tokio::spawn(async move {
-            let pid_str = process.pid.to_string();
             for _ in 0..20 {
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 if !process.is_alive(&proc_root) {
                     return;
                 }
-                let ok = tokio::process::Command::new("nsenter")
-                    .args([
-                        "-t",
-                        &pid_str,
-                        "-m",
-                        "-p",
-                        "--",
+                let Ok(mut helper) = guest_command(&instance, process.pid) else {
+                    return;
+                };
+                let ok = helper.args([
                         "/system/bin/sh",
                         "-c",
                         "[ -p /dev/input/wl_touch_events ] && for p in /dev/input/wl_*_events; do (exec 3>\"$p\" &) ; done",
@@ -402,6 +425,13 @@ impl ContainerHost for LinuxHost {
             }
         });
     }
+}
+
+/// Kernel clock ticks per second for `/proc/<pid>/stat` times.
+fn clock_ticks() -> u64 {
+    // SAFETY: sysconf takes no pointers and has no preconditions.
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    u64::try_from(ticks).ok().filter(|&t| t > 0).unwrap_or(100)
 }
 
 /// Signals exactly the recorded process. A pidfd pins the process, then the identity is
@@ -700,9 +730,7 @@ impl LinuxContainerBackend {
             bail!("instance `{instance_id}` init process is no longer alive");
         };
 
-        let pid_str = process.pid.to_string();
-        let output = tokio::process::Command::new("nsenter")
-            .args(["-t", &pid_str, "-m", "-p", "-u", "-i", "-n", "--"])
+        let output = guest_command(instance_id, process.pid)?
             .args(args)
             .env("PATH", "/system/bin:/vendor/bin:/sbin")
             .env("ANDROID_ROOT", "/system")
@@ -1230,21 +1258,27 @@ impl Inner {
         }
     }
 
+    /// Freezing is all or nothing: it is refused unless the instance cgroup holds exactly the
+    /// guest's processes, and any failure after the request withdraws it again. Thawing never
+    /// depends on coverage, so a guest can always be resumed.
     async fn set_frozen(self: Arc<Self>, id: String, frozen: bool) -> Result<()> {
         let _op = self.lock_op(&id).await;
         let verb = if frozen { "frozen" } else { "thawed" };
-        let process = {
+        let found = {
             let registry = lock(&self.registry);
             match registry.get(&id) {
                 Some(entry) if entry.phase != Phase::Running || !entry.resources.cgroup => bail!(
                     "instance `{id}` is {} and cannot be {verb}",
                     entry.phase.label()
                 ),
-                Some(entry) => Some(entry.resources.process),
+                Some(entry) => Some((
+                    entry.resources.process,
+                    entry.resources.pid_namespace.clone(),
+                )),
                 None => None,
             }
         };
-        let Some(process) = process else {
+        let Some((process, namespace)) = found else {
             let action = if frozen {
                 "cannot freeze"
             } else {
@@ -1255,19 +1289,74 @@ impl Inner {
         if !process.is_some_and(|p| self.host.is_alive(&p)) {
             bail!("instance `{id}` is not running (Android init has exited)");
         }
-        self.host.set_frozen(&id, frozen)?;
+        if !frozen {
+            return self.thaw_confirmed(&id).await;
+        }
+
+        let Some(namespace) = namespace else {
+            bail!(
+                "cannot freeze `{id}`: its PID namespace is unknown, so the processes the freezer would stop cannot be checked. Nothing was changed."
+            );
+        };
+        if let Some(reason) = self.freeze_blocker(&id, &namespace).await {
+            bail!("cannot freeze `{id}`: {reason}. Nothing was changed.");
+        }
+
+        let failure = match self.host.set_frozen(&id, true) {
+            Err(err) => format!("{err:#}"),
+            Ok(()) => {
+                let confirmed = self
+                    .wait_until(self.timing.freeze_confirm, || self.host.is_frozen(&id))
+                    .await;
+                if !confirmed {
+                    format!(
+                        "the freeze was not confirmed within {:?}",
+                        self.timing.freeze_confirm
+                    )
+                } else {
+                    // A process may have left the instance cgroup while the freeze settled.
+                    match self.freeze_blocker(&id, &namespace).await {
+                        None => return Ok(()),
+                        Some(reason) => format!("after freezing, {reason}"),
+                    }
+                }
+            }
+        };
+
+        // Never leave a guest partly frozen behind an error.
+        match self.thaw_confirmed(&id).await {
+            Ok(()) => bail!(
+                "could not freeze `{id}`: {failure}. The freeze was withdrawn and the guest keeps running."
+            ),
+            Err(err) => bail!(
+                "could not freeze `{id}`: {failure}. Withdrawing the freeze also failed ({err:#}), so the guest may be partially frozen. Run thaw for this instance, or stop it."
+            ),
+        }
+    }
+
+    async fn thaw_confirmed(&self, id: &str) -> Result<()> {
+        self.host.set_frozen(id, false)?;
         let confirmed = self
-            .wait_until(self.timing.freeze_confirm, || {
-                self.host.is_frozen(&id) == frozen
-            })
+            .wait_until(self.timing.freeze_confirm, || !self.host.is_frozen(id))
             .await;
         if !confirmed {
             bail!(
-                "instance `{id}` was not confirmed {verb} within {:?}",
+                "instance `{id}` was not confirmed thawed within {:?}",
                 self.timing.freeze_confirm
             );
         }
         Ok(())
+    }
+
+    /// Why freezing the instance cgroup would not stop exactly this guest, if anything.
+    /// A check that cannot run counts as a reason, so it never leaves a freeze in place.
+    async fn freeze_blocker(&self, id: &str, namespace: &Path) -> Option<String> {
+        let host = Arc::clone(&self.host);
+        let id = id.to_string();
+        let namespace = namespace.to_path_buf();
+        tokio::task::spawn_blocking(move || host.scan_membership(&id, &namespace).freeze_blocker())
+            .await
+            .unwrap_or_else(|err| Some(format!("the coverage check failed ({err})")))
     }
 
     /// Stops the container process (if any) with confirmation, then releases every recorded
@@ -1506,23 +1595,28 @@ impl Inner {
             .ok_or_else(|| anyhow!("instance `{id}` is not active in daemon"))
     }
 
-    /// Builds statuses from a registry snapshot with exactly one `/proc` PSS scan for all
-    /// instances. Runs outside the registry lock.
+    /// Builds statuses from a registry snapshot with exactly one `/proc` scan for all
+    /// instances (PSS, CPU time and cgroup membership). Runs outside the registry lock.
     fn build_statuses(&self, snapshots: Vec<Snapshot>) -> Vec<InstanceStatus> {
         let alive: Vec<bool> = snapshots
             .iter()
             .map(|s| s.process.is_some_and(|p| self.host.is_alive(&p)))
             .collect();
-        let namespaces: Vec<PathBuf> = snapshots
+        let targets: Vec<GuestTarget> = snapshots
             .iter()
             .zip(&alive)
             .filter(|(_, alive)| **alive)
-            .filter_map(|(s, _)| s.pid_namespace.clone())
+            .filter_map(|(s, _)| {
+                Some(GuestTarget {
+                    namespace: s.pid_namespace.clone()?,
+                    cgroup: InstanceCgroup::proc_path(&s.config.id),
+                })
+            })
             .collect();
-        let pss = if namespaces.is_empty() {
+        let samples = if targets.is_empty() {
             HashMap::new()
         } else {
-            self.host.sample_pss(&namespaces)
+            self.host.sample_guests(&targets)
         };
 
         snapshots
@@ -1530,29 +1624,34 @@ impl Inner {
             .zip(alive)
             .map(|(snap, alive)| {
                 let id = snap.config.id.as_str();
+                let running = alive && snap.phase == Phase::Running;
+                let frozen = running && snap.cgroup && self.host.is_frozen(id);
                 let state = match snap.phase {
                     Phase::Starting => InstanceState::Starting,
                     Phase::Stopping => InstanceState::Stopping,
                     Phase::Failed => InstanceState::Failed,
                     // Exited without a stop request; the exit monitor is releasing it.
                     Phase::Running if !alive => InstanceState::Failed,
-                    Phase::Running if snap.cgroup && self.host.is_frozen(id) => {
-                        InstanceState::Frozen
-                    }
+                    // Also when only part of the guest is frozen, so thaw stays offered;
+                    // `coverage.partially_frozen` tells the two apart.
+                    Phase::Running if frozen => InstanceState::Frozen,
                     Phase::Running => InstanceState::Running,
                 };
-                let memory_current_bytes = if alive {
-                    let sample = snap.pid_namespace.as_ref().and_then(|ns| pss.get(ns));
-                    NamespacePss::bytes_or_else(sample, || {
-                        if snap.cgroup {
-                            self.host.memory_current_bytes(id)
-                        } else {
-                            0
-                        }
-                    })
+                let sample = snap.pid_namespace.as_ref().and_then(|ns| samples.get(ns));
+                let (memory_current_bytes, memory_source) = if alive {
+                    coverage::guest_memory(
+                        sample,
+                        snap.cgroup.then_some(|| self.host.memory_current_bytes(id)),
+                    )
                 } else {
-                    0
+                    (0, MemorySource::Unavailable)
                 };
+                let report = running.then(|| {
+                    let limits = snap.cgroup.then(|| {
+                        coverage::check_limits(&snap.config.resources, &self.host.read_limits(id))
+                    });
+                    coverage::build_coverage(sample, memory_source, frozen, limits)
+                });
                 InstanceStatus {
                     id: snap.config.id.clone(),
                     name: snap.config.name.clone(),
@@ -1571,6 +1670,7 @@ impl Inner {
                         },
                         pid: snap.process.filter(|_| alive).map(|p| p.pid),
                         current_fps: 0.0,
+                        coverage: report.map(Box::new),
                     },
                 }
             })
@@ -1693,9 +1793,12 @@ fn select_translation_overlays(paths: &FerroPaths, config: &InstanceConfig) -> V
 /// so Android `/init` runs as PID 1 inside its isolated namespace and `pivot_root`s cleanly.
 ///
 /// The bootstrap child joins the instance cgroup before creating the PID namespace, so `/init`
-/// and all descendants are limited and freezable from the start. A close-on-exec status pipe
-/// confirms the exec: EOF without data means `/init` replaced the child; otherwise the child
-/// reports its setup error and exits. Both waits are bounded by `timeout`.
+/// and all descendants are limited and freezable from the start. It then creates a cgroup
+/// namespace rooted at the instance cgroup: every cgroup Android creates (`uid_*/pid_*`)
+/// stays below it, inside the task, memory and CPU limits, and the host hierarchy is hidden.
+/// A close-on-exec status pipe confirms the exec: EOF without data means `/init` replaced the
+/// child; otherwise the child reports its setup error and exits. Both waits are bounded by
+/// `timeout`.
 fn spawn_android_init(
     spec: &ContainerSpawnSpec,
     cgroup_procs: &Path,
@@ -1755,12 +1858,14 @@ fn spawn_android_init(
             if !attach_self_to_cgroup(&procs) {
                 unsafe { libc::_exit(104) };
             }
-            // Isolate namespaces BEFORE spawning the PID-1 grandchild.
+            // Isolate namespaces BEFORE spawning the PID-1 grandchild. The cgroup namespace
+            // must follow the cgroup join above: its root is the cgroup we are in right now.
             let flags = CloneFlags::CLONE_NEWPID
                 | CloneFlags::CLONE_NEWNS
                 | CloneFlags::CLONE_NEWUTS
                 | CloneFlags::CLONE_NEWIPC
-                | CloneFlags::CLONE_NEWNET;
+                | CloneFlags::CLONE_NEWNET
+                | CloneFlags::CLONE_NEWCGROUP;
             if unshare(flags).is_err() {
                 unsafe { libc::_exit(101) };
             }
@@ -1788,12 +1893,45 @@ fn spawn_android_init(
 
 fn describe_bootstrap_exit(status: nix::Result<WaitStatus>) -> String {
     match status {
-        Ok(WaitStatus::Exited(_, 101)) => "creating namespaces failed".to_string(),
+        Ok(WaitStatus::Exited(_, 101)) => {
+            "creating the PID, mount, UTS, IPC, network or cgroup namespace failed".to_string()
+        }
         Ok(WaitStatus::Exited(_, 103)) => "forking /init failed".to_string(),
         Ok(WaitStatus::Exited(_, 104)) => "joining the instance cgroup failed".to_string(),
         Ok(other) => format!("{other:?}"),
         Err(errno) => format!("waitpid failed: {errno}"),
     }
+}
+
+/// Entering the guest namespaces does not move the helper into its cgroup.
+/// Attach before nsenter can fork, so guest commands inherit the same task budget.
+fn guest_command(instance_id: &str, pid: u32) -> Result<tokio::process::Command> {
+    let mut command = tokio::process::Command::new("/usr/bin/nsenter");
+    command
+        .arg("-t")
+        .arg(pid.to_string())
+        .args(["-C", "-m", "-p", "-u", "-i", "-n", "--"]);
+    constrain_helper(
+        &mut command,
+        &InstanceCgroup::for_instance(instance_id).procs_path(),
+    )?;
+    Ok(command)
+}
+
+fn constrain_helper(command: &mut tokio::process::Command, path: &Path) -> Result<()> {
+    let procs = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: the post-fork closure only writes through async-signal-safe libc
+    // calls and constructs a raw errno. It never mutates the daemon's cgroup.
+    unsafe {
+        command.pre_exec(move || {
+            if attach_self_to_cgroup(&procs) {
+                Ok(())
+            } else {
+                Err(io::Error::from_raw_os_error(libc::EIO))
+            }
+        });
+    }
+    Ok(())
 }
 
 /// Moves the calling process into a cgroup by writing `0` to its `cgroup.procs`.
@@ -2089,13 +2227,22 @@ fn container_child_exec(spec: &ContainerSpawnSpec) -> Result<std::convert::Infal
         MsFlags::MS_RDONLY | MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV,
         None::<&str>,
     )?;
-    let _ = mount(
+    // The only cgroup mount the daemon makes. Inside the cgroup namespace it shows the
+    // instance cgroup as root, never the host hierarchy. Android may mount more hierarchies
+    // itself (see its cgroups.json); those are namespaced the same way.
+    mount(
         Some("cgroup2"),
         "/sys/fs/cgroup",
         Some("cgroup2"),
         MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV,
         None::<&str>,
-    );
+    )
+    .context("could not mount the guest's cgroup2 view")?;
+    let own_cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .context("could not read the guest's cgroup membership")?;
+    let pids_max = std::fs::read_to_string("/sys/fs/cgroup/pids.max").ok();
+    coverage::check_guest_cgroup_view(&own_cgroup, pids_max.as_deref())
+        .map_err(|reason| anyhow!("refusing to boot without cgroup containment: {reason}"))?;
 
     // Detach old host root completely.
     umount2("/.old_root", MntFlags::MNT_DETACH)?;
@@ -2170,6 +2317,19 @@ mod tests {
         pss_scans: usize,
         /// Instances whose host state cannot be read.
         unreadable: HashSet<String>,
+        /// Guest processes besides `init`, by the cgroup each is in (`None`: unreadable).
+        members: HashMap<String, Vec<Option<String>>>,
+        /// Instances whose cgroup also holds a process outside the guest.
+        foreign: HashSet<String>,
+        /// A guest process moves to this cgroup once the instance is frozen.
+        escape_on_freeze: HashMap<String, String>,
+        /// Instances whose freeze the kernel never confirms.
+        freeze_stuck: HashSet<String>,
+        /// Instances the status scan does not find.
+        unscannable: HashSet<String>,
+        limits: HashMap<String, ResourceLimits>,
+        /// Limit files that differ from what was written.
+        limit_files: HashMap<String, LimitFiles>,
     }
 
     #[derive(Default)]
@@ -2205,6 +2365,35 @@ mod tests {
                     proc_.alive = false;
                 }
             }
+        }
+
+        /// Adds a guest process in `cgroup` (`None`: its cgroup cannot be read).
+        fn add_member(&self, instance: &str, cgroup: Option<&str>) {
+            self.st()
+                .members
+                .entry(instance.to_string())
+                .or_default()
+                .push(cgroup.map(str::to_string));
+        }
+
+        /// Membership of a live guest: `init` in its own cgroup plus the extra members.
+        fn guest_sample(st: &FakeState, instance: &str) -> GuestSample {
+            let own = InstanceCgroup::proc_path(instance);
+            let mut sample = GuestSample {
+                inside: 1,
+                ..GuestSample::default()
+            };
+            for member in st.members.get(instance).into_iter().flatten() {
+                match member {
+                    Some(path) if coverage::in_subtree(path, &own) => sample.inside += 1,
+                    Some(path) => {
+                        sample.outside += 1;
+                        *sample.outside_cgroups.entry(path.clone()).or_default() += 1;
+                    }
+                    None => sample.unreadable += 1,
+                }
+            }
+            sample
         }
 
         fn alive_count(&self) -> usize {
@@ -2282,10 +2471,22 @@ mod tests {
             Ok(())
         }
 
-        fn create_cgroup(&self, instance_id: &str, _limits: &ResourceLimits) -> Result<()> {
+        fn create_cgroup(&self, instance_id: &str, limits: &ResourceLimits) -> Result<()> {
             // Directory exists before limits fail, like a partial real creation.
-            self.st().cgroups.insert(instance_id.to_string());
-            self.check("cgroup")
+            let mut st = self.st();
+            st.cgroups.insert(instance_id.to_string());
+            st.limits.insert(instance_id.to_string(), limits.clone());
+            drop(st);
+            self.check("cgroup")?;
+            let violations =
+                coverage::containment_violations(limits, &self.read_limits(instance_id));
+            if !violations.is_empty() {
+                bail!(
+                    "refusing to boot without resource containment: {}",
+                    violations.join("; ")
+                );
+            }
+            Ok(())
         }
 
         fn remove_cgroup(&self, instance_id: &str) -> Result<()> {
@@ -2313,10 +2514,16 @@ mod tests {
         }
 
         fn set_frozen(&self, instance_id: &str, frozen: bool) -> Result<()> {
-            self.check("freeze")?;
+            self.check(if frozen { "freeze" } else { "thaw" })?;
             let mut st = self.st();
             if frozen {
                 st.frozen.insert(instance_id.to_string());
+                if let Some(path) = st.escape_on_freeze.remove(instance_id) {
+                    st.members
+                        .entry(instance_id.to_string())
+                        .or_default()
+                        .push(Some(path));
+                }
             } else {
                 st.frozen.remove(instance_id);
             }
@@ -2324,7 +2531,8 @@ mod tests {
         }
 
         fn is_frozen(&self, instance_id: &str) -> bool {
-            self.st().frozen.contains(instance_id)
+            let st = self.st();
+            st.frozen.contains(instance_id) && !st.freeze_stuck.contains(instance_id)
         }
 
         fn spawn_init(
@@ -2412,30 +2620,58 @@ mod tests {
                 .any(|(pid, p)| p.alive && namespace == Path::new(&format!("pid:[{pid}]")))
         }
 
-        fn sample_pss(&self, namespaces: &[PathBuf]) -> HashMap<PathBuf, NamespacePss> {
+        fn sample_guests(&self, targets: &[GuestTarget]) -> HashMap<PathBuf, GuestSample> {
             std::thread::sleep(self.sample_delay);
             let mut st = self.st();
             st.pss_scans += 1;
             let mut out = HashMap::new();
             for (pid, proc_) in &st.procs {
                 let ns = PathBuf::from(format!("pid:[{pid}]"));
-                if proc_.alive && namespaces.contains(&ns) {
-                    let kb = st.pss_kb.get(&proc_.instance).copied().unwrap_or(0);
-                    out.insert(
-                        ns,
-                        NamespacePss {
-                            pss_kb: kb,
-                            sampled: 1,
-                            vanished: 0,
-                        },
-                    );
+                if !proc_.alive || st.unscannable.contains(&proc_.instance) {
+                    continue;
                 }
+                let Some(target) = targets.iter().find(|t| t.namespace == ns) else {
+                    continue;
+                };
+                assert_eq!(target.cgroup, InstanceCgroup::proc_path(&proc_.instance));
+                let mut sample = Self::guest_sample(&st, &proc_.instance);
+                sample.pss_kb = st.pss_kb.get(&proc_.instance).copied().unwrap_or(0);
+                sample.pss_sampled = 1;
+                sample.cpu_usec = 9_000;
+                sample.cpu_sampled = sample.processes();
+                out.insert(ns, sample);
             }
             out
         }
 
-        fn memory_current_bytes(&self, _instance_id: &str) -> u64 {
-            777
+        fn scan_membership(&self, instance_id: &str, namespace: &Path) -> GuestSample {
+            let st = self.st();
+            let found = st.procs.iter().any(|(pid, p)| {
+                p.alive
+                    && p.instance == instance_id
+                    && namespace == Path::new(&format!("pid:[{pid}]"))
+            });
+            let mut sample = if found {
+                Self::guest_sample(&st, instance_id)
+            } else {
+                GuestSample::default()
+            };
+            sample.foreign_in_cgroup = Some(u32::from(st.foreign.contains(instance_id)));
+            sample
+        }
+
+        fn read_limits(&self, instance_id: &str) -> LimitFiles {
+            let st = self.st();
+            st.limit_files.get(instance_id).cloned().unwrap_or_else(|| {
+                st.limits
+                    .get(instance_id)
+                    .map(LimitFiles::expected)
+                    .unwrap_or_default()
+            })
+        }
+
+        fn memory_current_bytes(&self, _instance_id: &str) -> Option<u64> {
+            Some(777)
         }
 
         fn cpu_usage_usec(&self, _instance_id: &str) -> u64 {
@@ -3117,6 +3353,271 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reports_cgroup_coverage_for_each_guest_in_one_scan() {
+        let fx = fixture("coverage");
+        for (id, slot) in [("full", 50), ("leaky", 51), ("blind", 52)] {
+            fx.backend.start(&config(id, slot), None).await.unwrap();
+        }
+        fx.host
+            .add_member("full", Some("/ferrodroid/full/uid_1000/pid_3"));
+        fx.host.add_member("leaky", Some("/uid_10057/pid_12"));
+        fx.host.add_member("leaky", Some("/uid_10057/pid_12"));
+        // A process in another guest's cgroup is not covered by its own.
+        fx.host.add_member("leaky", Some("/ferrodroid/full"));
+        fx.host.add_member("leaky", None);
+        {
+            let mut st = fx.host.st();
+            st.pss_kb.insert("full".into(), 100);
+            st.pss_kb.insert("leaky".into(), 200);
+            st.unscannable.insert("blind".into());
+            st.limit_files.insert(
+                "leaky".into(),
+                LimitFiles {
+                    cpu_max: Some("max 100000\n".into()),
+                    ..LimitFiles::expected(&ResourceLimits::default())
+                },
+            );
+            st.pss_scans = 0;
+        }
+        let list = fx.backend.list_statuses().await.unwrap();
+        assert_eq!(fx.host.st().pss_scans, 1, "one scan covers every guest");
+        let status_of = |id: &str| list.iter().find(|s| s.id == id).unwrap().clone();
+        let report_of = |id: &str| status_of(id).metrics.coverage.unwrap();
+
+        let full = report_of("full");
+        assert_eq!((full.guest_processes, full.in_instance_cgroup), (2, 2));
+        assert!(full.cgroup_complete && full.memory_complete);
+        assert_eq!(full.memory_source, MemorySource::GuestPss);
+        assert_eq!(status_of("full").metrics.memory_current_bytes, 100 * 1024);
+        assert_eq!(full.guest_cpu_usec, Some(9_000));
+        let limits = full.limits.clone().unwrap();
+        assert_eq!(limits.pids_max, Some(coverage::GUEST_TASK_LIMIT));
+        assert_eq!(limits.cpu_quota_percent, Some(200));
+        assert!(full.warnings.is_empty(), "{:?}", full.warnings);
+
+        let leaky = report_of("leaky");
+        assert_eq!(
+            (
+                leaky.guest_processes,
+                leaky.in_instance_cgroup,
+                leaky.outside_instance_cgroup,
+                leaky.unreadable_processes
+            ),
+            (5, 1, 3, 1)
+        );
+        assert!(!leaky.cgroup_complete);
+        assert!(
+            !leaky.memory_complete,
+            "an unreadable process may hold memory"
+        );
+        assert_eq!(
+            leaky.outside_cgroups,
+            vec![
+                "/uid_10057/pid_12".to_string(),
+                "/ferrodroid/full".to_string()
+            ]
+        );
+        assert_eq!(leaky.limits.as_ref().unwrap().cpu_quota_percent, None);
+        let text = leaky.warnings.join("\n");
+        assert!(
+            text.contains("3 of 5 guest processes run outside"),
+            "{text}"
+        );
+        assert!(text.contains("could not be read"), "{text}");
+        assert!(text.contains("Limit: cpu.max allows unlimited"), "{text}");
+
+        let blind = report_of("blind");
+        assert_eq!(blind.guest_processes, 0);
+        assert!(!blind.cgroup_complete && !blind.memory_complete);
+        assert_eq!(blind.memory_source, MemorySource::InstanceCgroup);
+        assert_eq!(status_of("blind").metrics.memory_current_bytes, 777);
+        assert!(
+            blind.warnings[0].contains("could not be scanned"),
+            "{:?}",
+            blind.warnings
+        );
+
+        for id in ["full", "leaky", "blind"] {
+            fx.backend.stop(id, true).await.unwrap();
+        }
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn freeze_is_refused_unless_exactly_the_guest_is_covered() {
+        let fx = fixture("freeze-partial");
+        fx.backend.start(&config("split", 53), None).await.unwrap();
+        fx.host.add_member("split", Some("/uid_1047/pid_9"));
+        let err = err_text(fx.backend.freeze("split").await.unwrap_err());
+        assert!(
+            err.contains(
+                "1 of 2 guest processes run outside the instance cgroup (in /uid_1047/pid_9)"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("Nothing was changed"), "{err}");
+        assert!(fx.host.st().frozen.is_empty());
+        let status = fx.backend.status("split").await.unwrap();
+        assert_eq!(status.state, InstanceState::Running);
+        assert!(!status.metrics.coverage.unwrap().partially_frozen);
+
+        fx.host.st().members.clear();
+        fx.host.add_member("split", None);
+        let err = err_text(fx.backend.freeze("split").await.unwrap_err());
+        assert!(err.contains("could not be read"), "{err}");
+        assert!(fx.host.st().frozen.is_empty());
+
+        // Host processes inside the instance cgroup would be frozen with the guest.
+        fx.host.st().members.clear();
+        fx.host.st().foreign.insert("split".into());
+        let err = err_text(fx.backend.freeze("split").await.unwrap_err());
+        assert!(err.contains("do not belong to the guest"), "{err}");
+        assert!(fx.host.st().frozen.is_empty());
+
+        fx.host.st().foreign.clear();
+        fx.host
+            .add_member("split", Some("/ferrodroid/split/uid_0/pid_4"));
+        fx.backend.freeze("split").await.unwrap();
+        fx.backend.thaw("split").await.unwrap();
+        fx.backend.stop("split", true).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn broken_or_unconfirmed_freeze_is_withdrawn() {
+        let fx = fixture("freeze-rollback");
+        fx.backend
+            .start(&config("slippery", 54), None)
+            .await
+            .unwrap();
+        fx.host
+            .st()
+            .escape_on_freeze
+            .insert("slippery".into(), "/uid_1047/pid_77".into());
+        let err = err_text(fx.backend.freeze("slippery").await.unwrap_err());
+        assert!(
+            err.contains("after freezing, 1 of 2 guest processes run outside"),
+            "{err}"
+        );
+        assert!(err.contains("The freeze was withdrawn"), "{err}");
+        assert!(fx.host.st().frozen.is_empty());
+        assert_eq!(
+            fx.backend.status("slippery").await.unwrap().state,
+            InstanceState::Running
+        );
+
+        fx.host.st().members.clear();
+        fx.host.st().freeze_stuck.insert("slippery".into());
+        let err = err_text(fx.backend.freeze("slippery").await.unwrap_err());
+        assert!(err.contains("was not confirmed"), "{err}");
+        assert!(err.contains("withdrawn"), "{err}");
+        assert!(fx.host.st().frozen.is_empty());
+
+        fx.host.st().freeze_stuck.clear();
+        fx.host.fail("freeze");
+        let err = err_text(fx.backend.freeze("slippery").await.unwrap_err());
+        assert!(err.contains("simulated freeze failure"), "{err}");
+        assert!(fx.host.st().frozen.is_empty());
+        fx.host.heal();
+        fx.backend.stop("slippery", true).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn failed_withdrawal_is_reported_and_thaw_recovers_the_guest() {
+        let fx = fixture("freeze-half");
+        fx.backend.start(&config("half", 55), None).await.unwrap();
+        fx.backend.start(&config("other", 57), None).await.unwrap();
+        fx.host
+            .st()
+            .escape_on_freeze
+            .insert("half".into(), "/uid_1047/pid_78".into());
+        fx.host.fail("thaw");
+        let err = err_text(fx.backend.freeze("half").await.unwrap_err());
+        assert!(err.contains("may be partially frozen"), "{err}");
+        assert!(err.contains("Run thaw"), "{err}");
+
+        let status = fx.backend.status("half").await.unwrap();
+        assert_eq!(status.state, InstanceState::Frozen, "thaw stays offered");
+        let report = status.metrics.coverage.unwrap();
+        assert!(report.partially_frozen);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("outside it keep running")),
+            "{:?}",
+            report.warnings
+        );
+        // The other guest is untouched.
+        let other = fx.backend.status("other").await.unwrap();
+        assert_eq!(other.state, InstanceState::Running);
+        assert!(other.metrics.coverage.unwrap().cgroup_complete);
+
+        fx.host.heal();
+        // Thawing does not depend on coverage, which is still partial.
+        fx.backend.thaw("half").await.unwrap();
+        let status = fx.backend.status("half").await.unwrap();
+        assert_eq!(status.state, InstanceState::Running);
+        assert!(!status.metrics.coverage.unwrap().partially_frozen);
+        for id in ["half", "other"] {
+            fx.backend.stop(id, true).await.unwrap();
+        }
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
+    async fn guest_never_boots_without_task_budget_or_memory_ceiling() {
+        let fx = fixture("contain");
+        let limits = ResourceLimits::default();
+        fx.host.st().limit_files.insert(
+            "storm".into(),
+            LimitFiles {
+                pids_max: Some("max\n".into()),
+                ..LimitFiles::expected(&limits)
+            },
+        );
+        let err = err_text(
+            fx.backend
+                .start(&config("storm", 56), None)
+                .await
+                .unwrap_err(),
+        );
+        assert!(
+            err.contains("pids.max must be 8192, but it is unlimited"),
+            "{err}"
+        );
+        assert_eq!(
+            fx.host.st().spawns,
+            0,
+            "nothing boots without a task budget"
+        );
+        fx.host.assert_baseline();
+
+        fx.host.st().limit_files.insert(
+            "storm".into(),
+            LimitFiles {
+                memory_max: None,
+                ..LimitFiles::expected(&limits)
+            },
+        );
+        let err = err_text(
+            fx.backend
+                .start(&config("storm", 56), None)
+                .await
+                .unwrap_err(),
+        );
+        assert!(err.contains("memory.max must be"), "{err}");
+        assert_eq!(fx.host.st().spawns, 0);
+        fx.host.assert_baseline();
+
+        fx.host.st().limit_files.clear();
+        fx.backend.start(&config("storm", 56), None).await.unwrap();
+        fx.backend.stop("storm", true).await.unwrap();
+        fx.host.assert_baseline();
+    }
+
+    #[tokio::test]
     async fn list_samples_pss_once_with_fallback() {
         let fx = fixture("pss");
         for (id, slot) in [("a", 20), ("b", 21), ("c", 22)] {
@@ -3275,7 +3776,7 @@ mod tests {
             .start(&config("fragile", 22), None)
             .await
             .unwrap();
-        fx.host.fail("freeze");
+        fx.host.fail("thaw");
         {
             let _log = panicking_logs();
             assert!(fx.backend.stop("fragile", false).await.is_err());
@@ -3729,6 +4230,23 @@ mod tests {
         let short = Instant::now() + Duration::from_millis(30);
         let err = read_to_end_limited(&read_end, &mut Vec::new(), short).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn guest_helpers_must_join_before_exec() {
+        let dir = std::env::temp_dir().join(format!("fd-helper-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("cgroup.procs");
+        let mut command = tokio::process::Command::new("/usr/bin/true");
+        constrain_helper(&mut command, &file).unwrap();
+        assert!(command.status().await.is_err());
+        std::fs::write(&file, b"").unwrap();
+        assert!(command.status().await.unwrap().success());
+        assert_eq!(std::fs::read(&file).unwrap(), b"0");
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let guest = guest_command("test", 42).unwrap();
+        assert!(guest.as_std().get_args().any(|arg| arg == "-C"));
     }
 
     #[test]

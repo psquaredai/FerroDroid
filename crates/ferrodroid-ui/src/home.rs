@@ -183,7 +183,16 @@ impl FerroDroidApp {
                             .values()
                             .filter(|a| a.state != InstanceState::Stopped)
                             .count(),
-                        format_ram_compact(snap.total_memory_mb())
+                        if snap.live_status.values().any(|a| a
+                            .metrics
+                            .coverage
+                            .as_ref()
+                            .is_some_and(|c| !c.memory_complete))
+                        {
+                            format!("{} (partial)", format_ram_compact(snap.total_memory_mb()))
+                        } else {
+                            format_ram_compact(snap.total_memory_mb())
+                        }
                     ));
                 }
                 let mut x = r.right() - 39. * s;
@@ -721,20 +730,66 @@ impl FerroDroidApp {
         if clicked.clicked() && !ui.rect_contains_pointer(menu) {
             self.toggle(id);
         }
-        clicked.on_hover_text(id);
+        clicked.on_hover_text(format!("{id}{}", resource_details(snap, id)));
     }
+}
+
+/// Keep the same resource information on home cards and in the instance list.
+pub(super) fn resource_details(snap: &UiSnapshot, id: &str) -> String {
+    if !snap.daemon_online || !snap.status_available {
+        return String::new();
+    }
+    let Some(c) = snap
+        .live_status
+        .get(id)
+        .and_then(|s| s.metrics.coverage.as_ref())
+    else {
+        return String::new();
+    };
+    let mut details = format!(
+        "\nCgroup covers {} of {} guest processes",
+        c.in_instance_cgroup, c.guest_processes
+    );
+    if let Some(limits) = &c.limits {
+        let mut parts = Vec::new();
+        if let Some(cpu) = limits.cpu_quota_percent {
+            parts.push(format!("CPU {cpu}%"));
+        }
+        if let Some(ram) = limits.memory_max_mb {
+            parts.push(format!("RAM {ram} MiB"));
+        }
+        if let Some(tasks) = limits.pids_max {
+            parts.push(match limits.pids_current {
+                Some(used) => format!("{used}/{tasks} tasks"),
+                None => format!("Task limit {tasks}"),
+            });
+        }
+        if !parts.is_empty() {
+            details.push('\n');
+            details.push_str(&parts.join("  ·  "));
+        }
+    }
+    for message in &c.warnings {
+        details.push('\n');
+        details.push_str(message);
+    }
+    details
 }
 
 pub(super) fn status(snap: &UiSnapshot, id: &str) -> (&'static str, Color32) {
     if !snap.daemon_online || !snap.status_available {
         return ("Unknown", TEXT_MUTED);
     }
-    match snap
-        .live_status
-        .get(id)
-        .map(|a| a.state)
-        .unwrap_or(InstanceState::Stopped)
-    {
+    let guest = snap.live_status.get(id);
+    let coverage = guest.and_then(|s| s.metrics.coverage.as_ref());
+    let warning = coverage
+        .is_some_and(|c| !c.cgroup_complete || !c.memory_complete || !c.warnings.is_empty());
+    match guest.map(|a| a.state).unwrap_or(InstanceState::Stopped) {
+        InstanceState::Frozen if coverage.is_some_and(|c| c.partially_frozen) => {
+            ("Partial freeze", STATUS_DANGER)
+        }
+        InstanceState::Frozen if warning => ("Frozen ⚠", ACCENT_AMBER_LIGHT),
+        InstanceState::Running if warning => ("Running ⚠", ACCENT_AMBER_LIGHT),
         InstanceState::Running => ("Running", STATUS_ONLINE),
         InstanceState::Starting => ("Starting", STATUS_ECO),
         InstanceState::Stopping => ("Stopping", STATUS_ECO),

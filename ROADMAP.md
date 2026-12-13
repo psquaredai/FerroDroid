@@ -13,7 +13,8 @@
 - [x] **Guard offline storage and service removal in tests.** Refuse changes when ownership or guest state cannot be checked. Test socket permissions and simulate installer failures without root.
 - [ ] **Check privileged access.** Test PolicyKit and systemd activation with the intended user and a second account. Verify socket permissions, Wayland and audio access, reboot, upgrade and removal. Confirm that offline checks work with records owned by root.
 - [ ] **Verify downloads.** Check images and translation packages against trusted digests before extraction. A corrupt or interrupted download must leave the working installation intact.
-- [ ] **Check resource limits.** Track Android processes that move outside the guest cgroup. Verify CPU and memory accounting, freeze and thaw against the full guest process list.
+- [x] **Test resource containment with simulated guests.** Require a cgroup namespace and a task budget, check hard memory limits and report incomplete process coverage. Test freeze rollback, resume and helper startup failures.
+- [ ] **Check resource limits on a disposable host.** Boot one guest and confirm every Android child cgroup, shell command and helper stays in the instance subtree. Check CPU, RAM, task counts, freeze and thaw against the full guest process list. Measure normal peaks before tuning the 8,192-task budget. Investigate Android camera and media crash loops and assess a combined budget before testing groups.
 
 ## 2. Test the release candidate
 
