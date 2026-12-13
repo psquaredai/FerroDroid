@@ -1,21 +1,23 @@
 # FerroDroid
 
-Run several Android 13 instances side by side in one Wayland window on Linux. Install and patch a game once, then create guests that share the game files and keep their own changes. Click a tile to focus it, switch to a single view, or mirror touch gestures across the grid.
+FerroDroid runs several Android 13 instances side by side in one Wayland window on x86_64 Linux. Click a tile to control it. Press **F9** to switch between that tile and the full grid.
 
-**Experimental · Linux x86_64 · Rust · [GPLv3](LICENSE) · [Roadmap to v0.1.0](ROADMAP.md)**
+You can install a game once, patch it and save the installation as a [template](#shared-templates) before signing in. Instances created from that template share the game files and keep their own changes.
 
-[Quick start](#quick-start) · [Saved groups](#saved-groups) · [Shared templates](#shared-templates) · [Controls](#controls) · [Benchmarks](#benchmarks) · [Known limits](#known-limits)
-
-![FerroDroid Home with four 720p guests selected for a grid launch](docs/images/launcher.png)
-
-*The desktop launcher with four test profiles selected. The cards use cover art. Android opens in a separate display window.*
+In [one Epic Seven test](#disk-space), four instances shared a 9.54 GiB template. At the tutorial screen, each instance used about 472 MiB of additional disk space.
 
 > [!WARNING]
-> Use a test machine and disposable profiles for the first run. The container daemon runs as root. Starting Android can enable IPv4 forwarding, create the `ferro0` bridge, change firewall rules and start a DHCP/DNS service. Some changes can remain after shutdown. [Review the known limits](#known-limits) before starting the engine.
+> **FerroDroid is experimental.** Use a test machine and disposable profiles. The daemon runs as root. Starting Android can enable IPv4 forwarding, create the `ferro0` bridge, change firewall rules and start a DHCP/DNS service. Some changes can persist after shutdown. Read the [known limits](#known-limits) before starting the engine.
+
+[Quick start](#quick-start) · [Controls](#controls) · [Saved groups](#saved-groups) · [Benchmarks](#benchmarks) · [Roadmap to v0.1.0](ROADMAP.md) · [GPLv3](LICENSE)
+
+![FerroDroid launcher with four 720p profiles selected](docs/images/launcher.png)
+
+*The launcher shows cover art for the selected profiles. The live Android grid opens in a separate window.*
 
 ## Quick start
 
-The [tested setup](benchmarks/2026-12-12-cachyos.md) used CachyOS, KDE Wayland, an AMD Radeon RX 9070 XT and Mesa. FerroDroid runs containers on the host kernel. KVM is optional.
+Android runs in containers that share your Linux kernel. KVM is optional. The [test machine](benchmarks/2026-12-12-cachyos.md) ran CachyOS with KDE Wayland, Mesa and a Radeon RX 9070 XT.
 
 | Component | What you need |
 | --- | --- |
@@ -33,7 +35,7 @@ For the build, check for `base-devel`, `rust` (or a current rustup toolchain), `
 
 ### Build and check the host
 
-Run these commands as your desktop user. If you already have a checkout, start in its root directory and skip the first two lines. Keep the three executables together so the launcher can find the CLI and daemon.
+Run these commands as your desktop user. If you already have a checkout, run the last two commands from the repository root.
 
 ```fish
 git clone https://github.com/psquaredai/FerroDroid.git
@@ -42,7 +44,9 @@ cargo build --release --workspace --locked
 ./target/release/ferrodroid doctor
 ```
 
-Check any `[FAIL]` entries before continuing. The report lists the data directory and daemon socket. Its RAM-based estimate cannot predict how many copies of a game will run.
+Resolve any `[FAIL]` entries before continuing. The instance count in the report is a rough estimate based on free RAM. A game can use much more memory than an idle Android guest.
+
+Keep all three binaries in `target/release` together so the launcher can find the CLI and daemon.
 
 ### Start one instance
 
@@ -50,45 +54,74 @@ Check any `[FAIL]` entries before continuing. The report lists the data director
 ./target/release/ferrodroid-ui
 ```
 
-1. In **Quick Setup**, choose **Download GAPPS** for Google Play or **Vanilla** for an image without Google apps. FerroDroid checks the system and vendor ZIPs against the sizes and SHA-256 digests in the [Waydroid OTA metadata](https://github.com/waydroid/waydroid/blob/main/tools/helpers/images.py) before extraction.
-2. For ARM games, install **Houdini** or **libndk**. FerroDroid checks each archive against a [pinned size and SHA-256 digest](crates/ferrodroid-images/src/downloader.rs). Match the ARM64 engine in the instance settings to the installed bridge.
-3. Choose **Create Instance**, give it a name and leave **Game Template** on **None (Standalone)**. Start with one guest at 1280 × 720.
-4. If the engine is offline, click **Start engine** and review the PolicyKit prompt. With the optional [systemd setup](#optional-systemd-setup), opening the launcher starts the engine on demand. When **Engine online** appears, choose **Launch** next to your guest in **Instances**. The launcher opens the display and starts Android.
-5. Check that Android responds to clicks and drags. Click **Stop** in **Instances** before closing the display. Start it again to check that your changes persist.
+1. In **Quick Setup**, choose **Download GAPPS** for Google Play or **Vanilla** for Android without Google apps.
+2. If your game needs ARM translation, choose **Install Houdini** or **libndk**. You can skip this step for x86 apps.
+3. Click **Create Instance**. Give the instance a name, select **1280 × 720** and leave **Game Template** on **None (Standalone)**. If you installed libndk, select **NDK** under **ARM64 Engine**. Click **Create**.
+4. If the engine is offline, click **Start engine** and review the PolicyKit prompt. The [optional systemd service](#optional-systemd-setup) starts the engine on demand.
+5. Once you see **Engine online**, open **Instances** and click **Launch** next to your instance. Android opens in a separate window.
+
+Try dragging down the Android notification shade. Change a setting, then click **Stop** in **Instances** before closing the display. Start the instance again and check that Android kept the setting. [Watch the task count](#monitoring-guest-resources) during this first run.
 
 ### Updating images
 
-An interrupted download can resume on the next attempt. An update needs enough free space for the installed image, the downloaded archives and the replacement files. FerroDroid stages the replacement pair before switching both images and their manifest together. If an update is interrupted during the switch, retry with the same name to recover the previous pair.
+<details>
+<summary>Download verification and recovery after an interrupted update</summary>
 
-Stop guests before replacing a translation layer. Shared image mounts can persist after the last guest stops. If an image is still mounted, use a different name with `ferrodroid image download --name` or retry after a reboot. Keep the launcher and daemon in the same mount namespace. Only import local images from a trusted source. The downloader checks archives during installation and does not recheck installed files on every boot.
+The [downloader](crates/ferrodroid-images/src/downloader.rs) checks the size and SHA-256 digest of each archive before extraction. It uses [Waydroid OTA metadata](https://github.com/waydroid/OTA) for the system and vendor images and pinned values for the ARM translation layers. These checks run at installation time. Only import local images from a trusted source.
+
+Downloads can resume after an interruption. Allow space for the current images, the ZIP files and the replacement images. FerroDroid prepares both images before switching them and their manifest together. If the switch fails halfway through, retry with the same image name to recover the previous pair.
+
+Stop all guests before replacing a translation layer. Shared images may stay mounted after the last guest stops. If an image is still mounted, use a different name with `ferrodroid image download --name` or retry after a reboot. Keep the launcher and daemon in the same mount namespace.
+
+</details>
+
+## Controls
+
+Click a tile in the **Android display window** to focus it. The title bar shows which modes are on. Before entering account details, check that it says `Sync: OFF`.
+
+| Key | Action |
+| --- | --- |
+| **F7** | Cycle audio between the focused tile, all tiles and mute |
+| **F8** | Mirror touch gestures across tiles or return to individual input |
+| **F9** | Switch between the grid and the focused tile |
+| **F10** | Toggle Eco mode for background tiles. The default target is 10 FPS |
+| **F11** | Toggle the built-in action RPG keymap. Turn it off for typing |
+| **Ctrl+V** | Type clipboard text into the focused Android field using the host keyboard layout |
 
 ## Saved groups
 
-In **Instances**, click **Clear**, select the rows you want and choose **Save group**. Name the group and save it. On **Home**, use the arrow next to the group name to switch groups or select the first 1, 2, 4 or 8 guests. Quick selection prioritizes guests created from templates.
+A group remembers which instances you want to launch together. In **Instances**, click **Clear**, select the rows you want and choose **Save group**. Give the group a name and save it.
 
-- Click a card to include or skip a guest for the next launch. **Launch** counts only checked, stopped guests. Use the card’s **…** menu for individual controls.
-- **Edit group** changes the saved membership. Removing a group keeps its instances. Missing guests stay visible until you remove them from the group.
-- **View all** opens the full list with state and RAM usage. **Manage** opens the shared template. **Settings** contains display defaults, images and diagnostics.
+On **Home**, use the arrow next to the group name to switch groups. The shortcuts for 1, 2, 4 or 8 guests select instances created from templates first.
 
-The launcher remembers groups and the last selection in `launcher-groups.toml` under the data root reported by `ferrodroid doctor`. Group names and membership stay on your machine.
+- Click a card to include or skip that guest for this launch. **Launch** counts only selected guests that are stopped. The **…** menu controls a single guest.
+- **Edit group** changes the saved list. Deleting a group leaves its instances intact. If an instance goes missing, its card stays in the group until you remove it.
+- **View all** lists every instance, its state and RAM use. **Manage** opens the shared template. **Settings** covers display defaults, images and diagnostics.
+
+The launcher saves groups and your last selection in `launcher-groups.toml` under the **Data Root** shown by `ferrodroid doctor`.
 
 ## Shared templates
 
-A template is a read-only copy of a stopped instance’s Android `/data`. OverlayFS gives each new guest a writable layer. Unchanged game assets stay shared. Updates, caches and saves written inside a guest use additional disk space.
-
-1. Install and patch the game in a standalone instance. Stop it **before signing in**.
-2. Open **Templates → Capture template**, select the stopped instance and give the template a name.
-3. Choose **Create guests…**. Review the prefix and count in the creation form, then click **Create**.
-4. In **Instances**, clear the selection, select the new guests and click **Launch**. Leave **F8** sync off while signing in. Check each guest’s account separately.
+A template is a read-only copy of a stopped instance’s Android `/data` directory. OverlayFS gives each new guest a writable layer for its saves, caches and updates. If a guest patches a large file, its own copy can take up considerable space.
 
 > [!IMPORTANT]
-> Cleanup removes selected Android identifiers and known Epic Seven profile files. Other apps or login providers may retain sessions. Full clones and captures with `--keep-accounts` can copy logins. Keep the original data until you have verified access to each profile.
+> **Capture the template before signing in.** FerroDroid removes selected Android identifiers and known Epic Seven profile files. Other apps may keep you signed in. Full clones and captures with `--keep-accounts` can copy logins. Keep the original data until you’ve checked access to each profile.
 
-Capture requires a standalone source. Stop all dependent guests before updating a template. A template with dependent instances cannot be deleted, even when they are stopped.
+1. Install and patch the game in a standalone instance. Stop the instance at the login screen.
+2. Open **Templates → Capture template**, select the stopped instance, name the template and click **Capture Template**.
+3. Choose **Create guests…**. Check the name prefix and number of guests, then click **Create**.
+4. In **Instances**, click **Clear**, select the new guests and click **Launch**. Check for `Sync: OFF` in the display title bar before signing in to each guest separately.
 
-If capture stops during replacement, the next template lookup or guest start can restore a single complete previous version. If several versions could be valid, FerroDroid stops and leaves them in place. Keep a backup of the entire data directory before updating. Hidden staging and retired directories can occupy disk space and may contain private data.
+<details>
+<summary>Updating a template and rebasing guests</summary>
 
-Rebase keeps guest-only files and general app saves. It refreshes selected packages, matching OBB files and Epic Seven resources when the template provides replacements. A full guest clone still copies account data. Use a pre-login template for separate accounts.
+Back up the entire data directory and stop all guests that use the template before replacing it. Only a standalone instance can serve as the source. You can’t delete a template while any instance depends on it, even if that instance is stopped.
+
+A rebase refreshes selected packages, matching OBB files and Epic Seven resources when the template has replacements. It leaves guest-only files and general app saves in place. [Testing with real Android profiles](ROADMAP.md#1-fix-before-the-alpha) is still on the pre-alpha checklist.
+
+If replacement stops halfway through, FerroDroid checks for a complete previous version the next time it looks up the template or starts a guest. If it finds several possible versions, it stops and leaves them in place. Hidden directories from earlier versions and interrupted updates may contain private data and use extra disk space.
+
+</details>
 
 <details>
 <summary>Fish CLI walkthrough for a fresh four-guest setup</summary>
@@ -141,49 +174,51 @@ The default display socket is `$XDG_RUNTIME_DIR/ferrodroid-0`. Use `ferrodroid c
 
 </details>
 
-## Controls
-
-Use these shortcuts in the **Android display window**. Its title shows the current modes.
-
-| Key | Action |
-| --- | --- |
-| **F7** | Cycle audio between the focused tile, all tiles and mute |
-| **F8** | Mirror touch gestures across tiles or return to individual input |
-| **F9** | Switch between the grid and the focused tile |
-| **F10** | Toggle Eco mode for background tiles. The default target is 10 FPS |
-| **F11** | Toggle the built-in action RPG keymap. Turn it off for typing |
-| **Ctrl+V** | Type clipboard text into the focused Android field using the host keyboard layout |
-
 ## Benchmarks
 
-In a [local Epic Seven test](benchmarks/2026-12-12-epic7-retest.md), four guests shared one patched installation. After an Android restart, the game showed four distinct player IDs. The comparison below covers **40 seconds per mode at the same tutorial dialogue** on a Ryzen 7 9800X3D and Radeon RX 9070 XT.
+Four Epic Seven guests ran from the same patched template. After an Android restart, the game showed a different player ID in each tile. An [earlier run](benchmarks/2026-12-12-epic7.md) had shown the same ID in every tile.
+
+### Disk space
+
+The [four-guest measurements](benchmarks/2026-12-12-epic7-retest.md#one-installation-separate-profiles) cover the template and each guest’s writable layer. They exclude Android, the ARM translation layer and the original standalone instance.
+
+A separate eight-guest check included Android and the ARM translation layer. The total came to **16.15 GiB** with four guests signed in and four at the login screen. That count excludes the original standalone instance and later patches.
+
+### Eco mode
+
+**F10** limits the frame rate of background tiles. In this test, four guests waited at the same Epic Seven tutorial dialogue for 40 seconds per mode. The host had a Ryzen 7 9800X3D and a Radeon RX 9070 XT.
 
 | Four guests at 1280 × 720 | Focused FPS | Each background guest | CPU share of host | GPU graphics time |
 | --- | ---: | ---: | ---: | ---: |
 | Eco off | 60 | 60 FPS | 6.67% | 6.42% |
 | Eco on | 60 | 10 FPS | 3.25% | 2.70% |
 
-FPS counts presentations, including repeated frames. The test excluded desktop audio and sustained combat. It did not establish a RAM saving.
+The FPS figures count frames presented by Android, including repeats. The test excluded combat and desktop audio. RAM use fell over time in both modes, so the results don’t establish a memory saving.
 
-A separate eight-guest check used **16.15 GiB** of allocated storage including Android, the ARM bridge and the shared game template. Four guests had signed in and four remained at login. The setup master and later patches were excluded. [Storage breakdown and test conditions](benchmarks/2026-12-12-epic7-retest.md) · [Raw measurements](benchmarks/2026-12-12-epic7-retest.csv) · [Android idle and animation tests](benchmarks/2026-12-12-cachyos.md)
+[Method and test conditions](benchmarks/2026-12-12-epic7-retest.md) · [Raw measurements](benchmarks/2026-12-12-epic7-retest.csv) · [Android idle and animation tests](benchmarks/2026-12-12-cachyos.md)
 
 ## Known limits
 
-- **Shutdown and recovery.** Stop all instances before restarting the daemon. If the engine restarts with a guest still active, follow the [recovery steps](#recovering-after-an-engine-restart).
-- **Host networking.** After the last guest stops, the daemon tries to release the network resources it created. Ownership tracking lasts for one daemon session. Crashes, unknown bridge ports or failed cleanup can leave resources behind. Other services may rely on forwarding. Firewall setup needs the iptables comment extension.
-- **Resource controls.** Older builds let Android processes leave the instance cgroup. A crash loop created tens of thousands of Android crash handlers on one host. The new containment checks still need real Android testing. Start with one disposable guest and [watch its task count](#monitoring-guest-resources).
-- **Display and audio.** Guest-side Eco pacing depends on the Android build. After a compositor crash, a frame cap may persist until the guest restarts. Audio focus depends on stream order. Without a usable host audio socket, Android starts with silent audio.
-- **Host access.** Keep the data directory private. Anyone with daemon access can start containers and run commands as root inside them. Use only trusted images. Avoid changing storage from a second mount namespace while guests are active.
-
-See the [roadmap](ROADMAP.md) for alpha blockers, playtests and planned features.
+- **Resource limits.** In an older build, Android processes escaped the guest’s cgroup. A crash loop spawned tens of thousands of crash handlers on one host. The new limits still need [testing with Android](ROADMAP.md#1-fix-before-the-alpha). Start with one disposable guest and [watch its task count](#monitoring-guest-resources).
+- **Networking.** The daemon tracks the network resources it creates until it exits. It tries to remove them when the last guest stops. A crash, an unfamiliar bridge port or a failed cleanup can leave changes behind. Other services may rely on forwarding. Firewall setup requires the iptables comment extension.
+- **Restarts.** Stop all guests before restarting the daemon. If it restarts while a guest is running, follow the [recovery steps](#recovering-after-an-engine-restart).
+- **Display and audio.** How well Eco mode limits background frames depends on the Android build. After a compositor crash, a frame cap may persist until the guest restarts. Audio focus depends on the order in which streams open. Android starts silently if it can’t use the host audio socket.
+- **Access.** Keep the data directory private. Anyone with daemon access can start containers and run commands as root inside them. Use only trusted images. Avoid changing storage from a second mount namespace while guests are active.
 
 ### Monitoring guest resources
 
-The engine gives each new guest a cgroup namespace and a provisional limit of **8,192 tasks**, including threads. Startup requires the task limit and any configured hard memory limit to match the kernel's values. CPU quota and soft memory limit mismatches produce warnings. The task budget applies to one guest. Several guests can still exhaust host resources.
+Hover over a guest card or instance row to see the task count, limits and warnings. The current limit is **8,192 tasks per guest**, including threads. The launcher warns at 90%. If the count keeps climbing, save your progress and stop the guest normally. Several guests can still exhaust the host’s resources.
 
-Hover over a guest card or instance row to see its limits, current tasks and any warnings. The launcher warns at 90% of the task budget. If the count keeps climbing, save progress and stop the guest normally. Check the engine version if the details are missing. Rebuilding the project leaves an installed service unchanged.
+<details>
+<summary>How the daemon enforces limits and reports missing data</summary>
 
-The CLI reports these values under `metrics.coverage` in `ferrodroid instance status guest-1`. When `cgroup_complete` is false, cgroup CPU time and limits may miss some processes. A partial RAM reading is marked with an asterisk. Freeze requires a complete membership check. If the launcher shows **Partial freeze**, use **Resume** and review the warnings before continuing.
+Each guest gets its own cgroup namespace. At startup the daemon checks that the kernel applied the task limit and any hard memory limit. A mismatch prevents startup. A CPU quota or soft memory limit mismatch produces a warning.
+
+Run `ferrodroid instance status guest-1` with your guest ID and check `metrics.coverage`. If `cgroup_complete` is false, CPU accounting and limits may miss some processes. An asterisk marks a partial RAM reading. If these details are missing, check the installed daemon version. Rebuilding the project leaves an installed service unchanged.
+
+Freezing a guest requires a complete membership check. If the launcher shows **Partial freeze**, choose **Resume** and review the warnings before continuing.
+
+</details>
 
 ### Recovering after an engine restart
 
@@ -197,16 +232,19 @@ Guests started by older builds may have no ownership record. Check that all gues
 
 ## How it fits together
 
-The [launcher](crates/ferrodroid-ui) and [CLI](crates/ferrodroid-cli) run as your desktop user. The [Smithay compositor](crates/ferrodroid-compositor) receives guest surfaces over Wayland, imports DMA-BUFs and routes [input](crates/ferrodroid-input). The [image store](crates/ferrodroid-images) manages images, templates and writable layers.
+FerroDroid is written in Rust. The [launcher](crates/ferrodroid-ui) and [CLI](crates/ferrodroid-cli) run as your desktop user. The [Smithay compositor](crates/ferrodroid-compositor) receives guest surfaces over Wayland, imports DMA-BUFs and routes [input](crates/ferrodroid-input). The [image store](crates/ferrodroid-images) manages images, templates and writable layers.
 
 The [daemon](crates/ferrodroid-daemon) handles mounts, namespaces, networking and container lifecycle. Clients use the [shared protocol](crates/ferrodroid-core) over `/run/ferrodroid/daemon.sock`. The socket uses mode `0600`. The daemon checks peer credentials and allows root and the configured desktop user.
 
 ## Optional systemd setup
 
-By default, the launcher requests PolicyKit authorization when you start the engine. On a personal Linux machine, you can instead install [a private socket](contrib/ferrodroidd.socket) and [a system service](contrib/ferrodroidd.service). The first client connection starts the privileged daemon. This includes the launcher's automatic status check. The daemon stays available after the launcher closes. Android guests still require a separate launch action.
+By default, the launcher asks for PolicyKit authorization when you start the engine. With the optional [socket](contrib/ferrodroidd.socket) and [service](contrib/ferrodroidd.service), opening the launcher triggers a status check that starts the daemon. It stays available after you close the launcher. You still start Android guests manually.
 
 > [!IMPORTANT]
-> This grants persistent access to the privileged engine to processes running under **one desktop UID** and root. Only enable it for a trusted account. Installation needs administrator authorization. Template capture still requests separate authorization.
+> Root and **every process running under the selected desktop UID** get persistent access to the privileged engine. Choose a trusted account. Installation requires administrator authorization. Template capture still requires separate authorization.
+
+<details>
+<summary>Install, check, update or remove the systemd service</summary>
 
 Build the release binaries first. Review [the installer](contrib/systemd.sh), then run these commands from the repository root as the desktop user who will control the engine. The first command checks the units without installing anything.
 
@@ -215,7 +253,9 @@ bash contrib/systemd.sh check
 bash contrib/systemd.sh install
 ```
 
-The installer pins the desktop UID and data root and uses the default runtime directory. It copies the daemon to `/usr/local/libexec/ferrodroidd` and the two units to `/etc/systemd/system`. All three installed files belong to root. It enables the socket for future boots. If a standalone daemon already owns the socket, it leaves that session alone. Stop guests normally before your next reboot. Otherwise the socket starts immediately.
+The installer records your desktop UID and data root and uses the default runtime directory. It installs the daemon at `/usr/local/libexec/ferrodroidd` and both units in `/etc/systemd/system`. Root owns all three files.
+
+The installer enables the socket for future boots and starts it immediately unless a standalone daemon already owns it. In that case the existing session continues. Stop all guests normally before rebooting.
 
 After activation, check the socket and trigger a connection as your desktop user. The service may be inactive before the first connection.
 
@@ -233,11 +273,13 @@ sudo systemctl stop ferrodroidd.socket ferrodroidd.service
 bash contrib/systemd.sh remove
 ```
 
+</details>
+
 ## Development
 
-Run the [workspace checks](ROADMAP.md#integration-checks) before submitting changes. Keep custom `FERRODROID_DATA` and `FERRODROID_RUNTIME` directories outside the checkout. Review `git diff --cached` before committing.
+[Report a bug on GitHub](https://github.com/psquaredai/FerroDroid/issues). Include the commit, kernel, GPU, desktop session and Android image. Describe how to reproduce the problem, what you expected and what happened. Remove account IDs, tokens and personal paths from logs and screenshots. Keep guest data and templates private.
 
-For a bug report, include the commit, kernel, GPU, desktop session, image, steps to reproduce and expected behavior. Remove account IDs, tokens and personal paths from logs and screenshots. Keep guest data and templates private.
+Before submitting changes, run the [workspace checks](ROADMAP.md#integration-checks). Keep custom `FERRODROID_DATA` and `FERRODROID_RUNTIME` directories outside the checkout. Review `git diff --cached` before committing.
 
 ## License
 
