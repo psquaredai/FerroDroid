@@ -1129,6 +1129,7 @@ impl Inner {
         let id = config.id.as_str();
         self.write_record(config, None)?;
         self.host.ensure_not_orphaned(id)?;
+        let layers = ferrodroid_images::lock_guest_layers(&self.paths)?;
         let (system_img, vendor_img) = self.host.resolve_image(&config.image_name)?;
 
         // Choose either Game-Template layered OverlayFS `/data` OR standalone `/data`.
@@ -1173,6 +1174,7 @@ impl Inner {
             merged: rootfs.clone(),
         })?;
         self.record(id, generation, |r| r.rootfs = Some(rootfs.clone()));
+        drop(layers);
 
         // 2. Mount isolated private binderfs and allocate binder/hwbinder/vndbinder.
         let binder_mount = self.paths.instance_binderfs_mount(id);
@@ -2754,6 +2756,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&root);
         let paths = FerroPaths::from_root(root.join("data"), root.join("run"));
+        paths.ensure_base_dirs().unwrap();
         let host = Arc::new(host);
         let backend = LinuxContainerBackend::with_host(
             paths,

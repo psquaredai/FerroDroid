@@ -50,11 +50,17 @@ Check any `[FAIL]` entries before continuing. The report lists the data director
 ./target/release/ferrodroid-ui
 ```
 
-1. In **Quick Setup**, choose **Download GAPPS** for Google Play or **Vanilla** for an image without Google apps. The downloader uses Waydroid OTA feeds and does not yet verify archives against trusted digests. Use trusted sources only.
-2. For ARM games, install **Houdini** or **libndk**. Match the ARM64 engine in the instance settings to the installed bridge.
+1. In **Quick Setup**, choose **Download GAPPS** for Google Play or **Vanilla** for an image without Google apps. FerroDroid checks the system and vendor ZIPs against the sizes and SHA-256 digests in the [Waydroid OTA metadata](https://github.com/waydroid/waydroid/blob/main/tools/helpers/images.py) before extraction.
+2. For ARM games, install **Houdini** or **libndk**. FerroDroid checks each archive against a [pinned size and SHA-256 digest](crates/ferrodroid-images/src/downloader.rs). Match the ARM64 engine in the instance settings to the installed bridge.
 3. Choose **Create Instance**, give it a name and leave **Game Template** on **None (Standalone)**. Start with one guest at 1280 × 720.
 4. If the engine is offline, click **Start engine** and review the PolicyKit prompt. With the optional [systemd setup](#optional-systemd-setup), opening the launcher starts the engine on demand. When **Engine online** appears, choose **Launch** next to your guest in **Instances**. The launcher opens the display and starts Android.
 5. Check that Android responds to clicks and drags. Click **Stop** in **Instances** before closing the display. Start it again to check that your changes persist.
+
+### Updating images
+
+An interrupted download can resume on the next attempt. An update needs enough free space for the installed image, the downloaded archives and the replacement files. FerroDroid stages the replacement pair before switching both images and their manifest together. If an update is interrupted during the switch, retry with the same name to recover the previous pair.
+
+Stop guests before replacing a translation layer. Shared image mounts can persist after the last guest stops. If an image is still mounted, use a different name with `ferrodroid image download --name` or retry after a reboot. Keep the launcher and daemon in the same mount namespace. Only import local images from a trusted source. The downloader checks archives during installation and does not recheck installed files on every boot.
 
 ## Saved groups
 

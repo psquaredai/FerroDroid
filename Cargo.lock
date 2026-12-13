@@ -906,8 +906,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ferrodroid-core",
+ "nix",
  "serde",
  "serde_json",
+ "sha2",
  "toml",
  "tracing",
 ]
