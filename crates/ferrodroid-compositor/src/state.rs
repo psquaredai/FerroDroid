@@ -1,6 +1,6 @@
 use crate::eco::EcoThrottler;
 use crate::layout::LayoutEngine;
-use ferrodroid_core::LayoutMode;
+use ferrodroid_core::{EcoModeConfig, LayoutMode};
 use ferrodroid_input::{KeymapProfile, MultiInstanceSync, VirtualInputEngine};
 use smithay::{
     backend::allocator::{Buffer, dmabuf::Dmabuf},
@@ -165,7 +165,7 @@ impl FerroCompositorState {
             display_handle: dh.clone(),
             host_clipboard_text: String::new(),
             layout,
-            eco: EcoThrottler::new(true, focused_fps, eco_fps),
+            eco: EcoThrottler::new(EcoModeConfig::default().enabled, focused_fps, eco_fps),
             input_engine,
             sync: MultiInstanceSync::default(),
             surface_committed: false,

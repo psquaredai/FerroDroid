@@ -16,3 +16,8 @@ smithay = { version = "0.7", default-features = false, features = [
     "wayland_frontend",
 ] }
 tracing.workspace = true
+dbus = "0.9"
+khronos-egl = { version = "6", features = ["static"] }
+serde.workspace = true
+serde_json.workspace = true
+tempfile = "3"

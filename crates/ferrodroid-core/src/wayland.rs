@@ -7,6 +7,38 @@ use std::path::{Path, PathBuf};
 /// Socket name used by `ferrodroid compositor` unless `--socket-name` is given.
 pub const DEFAULT_COMPOSITOR_SOCKET: &str = "ferrodroid-0";
 
+/// Reserved for launcher-managed, one-profile displays. Using the validated
+/// instance ID keeps socket names stable across launches and independent of order.
+pub fn profile_socket(id: &str) -> Result<String> {
+    crate::validation::validate_instance_id(id).map_err(anyhow::Error::msg)?;
+    Ok(format!("fd-win-{id}"))
+}
+
+pub fn window_profile(socket: &str) -> Option<&str> {
+    let id = socket.strip_prefix("fd-win-")?;
+    crate::validation::validate_instance_id(id).ok()?;
+    Some(id)
+}
+
+/// Serialize the launcher's socket lookup + Android start with display shutdown.
+/// Rebinding the same pathname cannot repair an already mounted socket inode.
+pub fn display_lock_file(display: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .write(true)
+        .open(display.with_extension("launch"))?;
+    Ok(file)
+}
+
+pub fn try_display_lock(display: &Path) -> Result<std::fs::File> {
+    let file = display_lock_file(display)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
 /// Where a started instance should render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayTarget<'a> {
@@ -102,6 +134,24 @@ mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn closing_a_window_cannot_race_a_new_launch_of_that_profile() {
+        let dir = TempDir::new();
+        let a = dir.0.join(profile_socket("raid-1").unwrap());
+        let b = dir.0.join(profile_socket("raid-2").unwrap());
+        let grid = dir.0.join(DEFAULT_COMPOSITOR_SOCKET);
+        let starting_grid = display_lock_file(&grid).unwrap();
+        starting_grid.try_lock_shared().unwrap();
+        assert!(try_display_lock(&grid).is_err());
+        drop(starting_grid);
+        assert!(try_display_lock(&grid).is_ok());
+        let starting = try_display_lock(&a).unwrap();
+        assert!(try_display_lock(&a).is_err());
+        assert!(try_display_lock(&b).is_ok());
+        drop(starting);
+        assert!(try_display_lock(&a).is_ok());
+    }
 
     struct TempDir(PathBuf);
 

@@ -3,7 +3,7 @@ use crate::layout::{
 };
 use crate::state::{FerroClientData, FerroCompositorState, client_is_connected};
 use anyhow::{Context, Result};
-use ferrodroid_core::LayoutMode;
+use ferrodroid_core::{FerroPaths, LayoutMode};
 use ferrodroid_input::{NormalizedPoint, TouchEvent};
 use smithay::{
     backend::{
@@ -115,6 +115,37 @@ pub fn run_compositor_with_daemon(
     config: CompositorConfig,
     daemon: std::path::PathBuf,
 ) -> Result<()> {
+    run_compositor_with_paths(config, daemon, FerroPaths::discover())
+}
+
+/// Also cover guests still booting or between surfaces. A daemon probe of the
+/// listening socket is not a guest and must not prevent an idle window closing.
+fn display_in_use(daemon: &std::path::Path, display: &std::path::Path) -> bool {
+    display_has_guests(
+        ferrodroid_core::guard::query_daemon(daemon, Duration::from_millis(500)),
+        display,
+    )
+}
+
+fn display_has_guests(view: ferrodroid_core::guard::DaemonView, display: &std::path::Path) -> bool {
+    use ferrodroid_core::guard::{self, DaemonView};
+    match view {
+        DaemonView::Online(guests) => guests.iter().any(|g| {
+            guard::is_active(g.state)
+                && g.wayland_socket.as_deref().map(std::path::Path::new) == Some(display)
+        }),
+        DaemonView::Unknown(_) => true,
+        DaemonView::Offline(_) => false,
+    }
+}
+
+pub fn run_compositor_with_paths(
+    config: CompositorConfig,
+    daemon: std::path::PathBuf,
+    paths: FerroPaths,
+) -> Result<()> {
+    let capture_available = daemon == paths.daemon_socket();
+    let profile = ferrodroid_core::wayland::window_profile(&config.socket_name);
     let mut display: Display<FerroCompositorState> =
         Display::new().context("failed to create Wayland display")?;
     let mut dh = display.handle();
@@ -128,11 +159,19 @@ pub fn run_compositor_with_daemon(
 
     let (mut backend, mut winit_loop) = winit::init::<GlesRenderer>()
         .map_err(|e| anyhow::anyhow!("failed to initialize winit GLES backend: {e:?}"))?;
-    update_window_title(backend.window(), &state, 0, false, AudioMode::FocusedOnly);
+    update_window_title(
+        backend.window(),
+        &state,
+        0,
+        false,
+        AudioMode::FocusedOnly,
+        profile,
+    );
     let _ = backend
         .window()
         .request_inner_size(smithay::reexports::winit::dpi::LogicalSize::new(
-            1296u32, 736u32,
+            if profile.is_some() { 832u32 } else { 1296 },
+            if profile.is_some() { 468u32 } else { 736 },
         ));
 
     // Advertise `zwp_linux_dmabuf_v1` filtered to Android SurfaceFlinger/gralloc formats.
@@ -163,6 +202,9 @@ pub fn run_compositor_with_daemon(
         .create_global::<FerroCompositorState>(&dh, dmabuf_formats);
     state.dmabuf_global = Some(dmabuf_global);
 
+    // Declare before the socket so a closing display releases the launch lock
+    // only after the listener and preview socket have both been removed.
+    let _retiring;
     let listener = ListeningSocket::bind(&config.socket_name)
         .with_context(|| format!("failed to bind Wayland socket `{}`", config.socket_name))?;
     let display_path = ferrodroid_core::wayland::socket_path(
@@ -170,10 +212,11 @@ pub fn run_compositor_with_daemon(
         &config.socket_name,
     )?
     .canonicalize()?;
+    let _placement = profile.map(|id| crate::placement::Tracker::start(&paths.data_root, id));
     let mut previews = crate::preview::Server::start(&display_path);
     let mut guest_fps = crate::guest_fps::GuestFps::new(
-        daemon,
-        display_path,
+        daemon.clone(),
+        display_path.clone(),
         config
             .eco_background_fps
             .clamp(1, config.focused_fps.max(1)),
@@ -198,16 +241,21 @@ pub fn run_compositor_with_daemon(
     let mut last_surface_ids: Vec<ObjectId> = Vec::new();
     let mut click_log_count: u32 = 0;
     let mut last_surface_count: usize = 0;
+    // The launcher holds the profile lock until Android has registered.
+    let mut idle_check = Instant::now() + Duration::from_secs(5);
     let mut last_elem_count: usize = usize::MAX;
     let mut last_boot_anim = Instant::now();
+    let mut configure_swap_interval = profile.is_some();
     let mut host_wants_redraw = true;
     let mut content_dirty = true;
     let mut title_dirty = false;
     let mut audio_mode = AudioMode::FocusedOnly;
     let mut audio_dirty = false;
     let mut close_requested = false;
+    let mut close = crate::close::Close::default();
     let mut ctrl_left_down = false;
     let mut ctrl_right_down = false;
+    let mut capture_down = false;
     let mut swallow_v_release = false;
     let mut pending_paste_trigger = false;
     let mut pending_clipboard_sync = true;
@@ -236,6 +284,7 @@ pub fn run_compositor_with_daemon(
                 if focused {
                     pending_clipboard_sync = true;
                 } else {
+                    capture_down = false;
                     ctrl_left_down = false;
                     ctrl_right_down = false;
                     // Release any active touch drag & held keys so Alt+Tab never leaves stuck inputs.
@@ -476,7 +525,25 @@ pub fn run_compositor_with_daemon(
                         }
 
                         // Compositor hotkeys (Linux evdev keycodes + 8 = XKB keycode).
+                        // Consume both edges and ignore key repeat. F6 opens a form only.
+                        if code.raw() == 72 {
+                            let trigger = pressed && !capture_down;
+                            capture_down = pressed;
+                            if trigger && capture_available {
+                                let peer = surfaces.get(layout.focused_index)
+                                    .and_then(|s| s.client())
+                                    .and_then(|c| c.get_credentials(&dh).ok())
+                                    .and_then(|cred| u32::try_from(cred.pid).ok());
+                                open_capture(paths.clone(), peer);
+                            } else if trigger {
+                                warn!("F6 requires the launcher's daemon socket");
+                            }
+                            return;
+                        }
                         // F7 = 73 (Audio), F8 = 74 (Sync), F9 = 75 (Grid/Single), F10 = 76 (Eco), F11 = 95 (Keymap)
+                        if profile.is_some() && (73..=76).contains(&code.raw()) {
+                            return;
+                        }
                         if pressed {
                             match code.raw() {
                                 73 => {
@@ -560,7 +627,7 @@ pub fn run_compositor_with_daemon(
             }
         });
 
-        if title_dirty {
+        if title_dirty && !close.pending() {
             title_dirty = false;
             update_window_title(
                 backend.window(),
@@ -568,12 +635,17 @@ pub fn run_compositor_with_daemon(
                 last_surface_count,
                 last_elem_count > 0 && last_elem_count != usize::MAX,
                 audio_mode,
+                profile,
             );
         }
 
         if audio_dirty {
             audio_dirty = false;
-            apply_pipewire_audio_focus(audio_mode, state.layout.focused_index);
+            // The legacy mixer enumerates all Android streams on this desktop.
+            // A one-profile window must never mute a different window's audio.
+            if profile.is_none() {
+                apply_pipewire_audio_focus(audio_mode, state.layout.focused_index);
+            }
         }
 
         if pending_release_all_keys {
@@ -630,9 +702,6 @@ pub fn run_compositor_with_daemon(
             }
         }
 
-        if close_requested {
-            return Ok(());
-        }
         match status {
             PumpStatus::Continue => {}
             PumpStatus::Exit(_) => return Ok(()),
@@ -656,6 +725,47 @@ pub fn run_compositor_with_daemon(
         let surfaces = collect_surfaces(&state);
         let surface_ids: Vec<ObjectId> = surfaces.iter().map(Resource::id).collect();
         let surfaces_changed = surface_ids != last_surface_ids;
+        if std::mem::take(&mut close_requested) && !close.pending() {
+            close.request(&daemon, &display_path, !surfaces.is_empty());
+            let name = profile.unwrap_or("Shared display");
+            backend
+                .window()
+                .set_title(&format!("FerroDroid · {name} | Closing…"));
+        }
+        if close.pending() {
+            match close.poll(!surfaces.is_empty()) {
+                Ok(Some(lock)) => {
+                    _retiring = lock;
+                    return Ok(());
+                }
+                Ok(None) => title_dirty |= !close.pending(),
+                Err(error) => {
+                    warn!(%error, "keeping display open after shutdown failed");
+                    let name = profile.unwrap_or("Shared display");
+                    backend.window().set_title(&format!(
+                        "FerroDroid · {name} | Close failed — check launcher"
+                    ));
+                    title_dirty = false;
+                    std::thread::spawn(move || {
+                        let _ = std::process::Command::new("notify-send")
+                            .args(["FerroDroid — Window kept open", &format!("{error:#}")])
+                            .status();
+                    });
+                }
+            }
+        } else if profile.is_some() && surfaces.is_empty() {
+            if surfaces_changed {
+                idle_check = Instant::now() + Duration::from_secs(2);
+            } else if Instant::now() >= idle_check {
+                if let Ok(lock) = ferrodroid_core::wayland::try_display_lock(&display_path)
+                    && !display_in_use(&daemon, &display_path)
+                {
+                    _retiring = lock;
+                    return Ok(());
+                }
+                idle_check = Instant::now() + Duration::from_secs(3);
+            }
+        }
         if surfaces_changed {
             last_surface_count = surfaces.len();
             if last_surface_count > 1 {
@@ -784,6 +894,17 @@ pub fn run_compositor_with_daemon(
                     .render(&mut framebuffer, size, Transform::Flipped180)
                     .map_err(|e| anyhow::anyhow!("GLES render start failed: {e:?}"))?;
 
+                // Winit already requests a frame callback. Mesa's additional FIFO
+                // callback can deadlock the first resize when KWin waits for the
+                // newly configured buffer before presenting the old one.
+                if std::mem::take(&mut configure_swap_interval) {
+                    let egl = khronos_egl::Instance::new(khronos_egl::Static);
+                    if let Some(display) = egl.get_current_display()
+                        && let Err(error) = egl.swap_interval(display, 0)
+                    {
+                        warn!(?error, "could not disable EGL swap pacing");
+                    }
+                }
                 // Deep slate background for clean gaming command-center look.
                 frame
                     .clear(Color32F::new(0.05, 0.06, 0.09, 1.0), &[damage])
@@ -1260,13 +1381,46 @@ fn dispatch_touch_events(
     }
 }
 
+/// Resolve Android init off the render thread. A missing match must never
+/// select another tile, even if the layout changed while opening the launcher.
+fn open_capture(paths: FerroPaths, peer: Option<u32>) {
+    std::thread::spawn(move || {
+        let pid =
+            peer.and_then(|pid| crate::guest_fps::init_pid(std::path::Path::new("/proc"), pid));
+        let launch = || -> Result<()> {
+            let ui = std::env::current_exe()?.with_file_name("ferrodroid-ui");
+            std::process::Command::new(ui)
+                .env("FERRODROID_DATA", paths.data_root)
+                .env("FERRODROID_RUNTIME", paths.runtime_dir)
+                .arg("--capture-pid")
+                .arg(pid.unwrap_or_default().to_string())
+                .spawn()?
+                .wait()?;
+            Ok(())
+        };
+        if let Err(err) = launch() {
+            warn!(%err, "could not open template capture");
+        }
+    });
+}
+
 fn update_window_title(
     window: &smithay::reexports::winit::window::Window,
     state: &FerroCompositorState,
     active_surfaces: usize,
     has_frames: bool,
     audio_mode: AudioMode,
+    profile: Option<&str>,
 ) {
+    if let Some(id) = profile {
+        let status = if has_frames {
+            "Template (F6) | Keymap (F11)"
+        } else {
+            "Starting Android…"
+        };
+        window.set_title(&format!("FerroDroid · {id} | {status}"));
+        return;
+    }
     if !has_frames {
         let status = if active_surfaces == 0 {
             "Waiting for Android instance..."
@@ -1290,7 +1444,7 @@ fn update_window_title(
     };
     let audio = audio_mode.label();
     window.set_title(&format!(
-        "FerroDroid ({active_surfaces}x) | Audio: {audio} (F7) | Sync: {sync} (F8) | {mode} (F9) | Eco: {eco} (F10) | Keymap: {km} (F11)"
+        "FerroDroid ({active_surfaces}x) | Template (F6) | Audio: {audio} (F7) | Sync: {sync} (F8) | {mode} (F9) | Eco: {eco} (F10) | Keymap: {km} (F11)"
     ));
 }
 
@@ -1667,6 +1821,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn idle_retirement_respects_booting_running_and_frozen_guests() {
+        use ferrodroid_core::{BackendKind, InstanceState, InstanceStatus, guard::DaemonView};
+        let path = std::path::Path::new("/run/user/1000/ferrodroid-0");
+        let guest = |state, socket: Option<&str>| InstanceStatus {
+            id: "raid-1".into(),
+            name: "raid-1".into(),
+            backend: BackendKind::LinuxContainer,
+            state,
+            ip_address: String::new(),
+            adb_port: 0,
+            recovery: None,
+            wayland_socket: socket.map(String::from),
+            metrics: Default::default(),
+        };
+        for state in [
+            InstanceState::Starting,
+            InstanceState::Running,
+            InstanceState::Frozen,
+        ] {
+            assert!(display_has_guests(
+                DaemonView::Online(vec![guest(state, path.to_str())]),
+                path
+            ));
+        }
+        assert!(!display_has_guests(
+            DaemonView::Online(vec![
+                guest(InstanceState::Stopped, path.to_str()),
+                guest(InstanceState::Running, Some("/other")),
+                guest(InstanceState::Running, None),
+            ]),
+            path
+        ));
+        assert!(display_has_guests(
+            DaemonView::Unknown("timeout".into()),
+            path
+        ));
+        assert!(!display_has_guests(
+            DaemonView::Offline("offline".into()),
+            path
+        ));
+    }
+
+    #[test]
     fn xkb_reverse_lookup_handles_german_and_us_layouts() {
         let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
         let de =
@@ -1849,6 +2046,24 @@ mod tests {
     }
 
     #[test]
+    fn background_tiles_run_at_full_rate_until_eco_is_enabled() {
+        let display = Display::<FerroCompositorState>::new().expect("wayland display");
+        let mut state = FerroCompositorState::new(&display.handle(), LayoutMode::MultiGrid, 60, 10);
+        assert!(!state.eco.eco_enabled);
+        assert_eq!(
+            state.eco.target_interval(false),
+            state.eco.target_interval(true)
+        );
+
+        state.eco.eco_enabled = true;
+        assert_eq!(state.eco.target_interval(false), Duration::from_millis(100));
+        assert_eq!(
+            state.eco.target_interval(true),
+            Duration::from_secs_f64(1.0 / 60.0)
+        );
+    }
+
+    #[test]
     fn two_clients_with_colliding_surface_ids_keep_separate_state_and_evict_on_disconnect() {
         use crate::state::FerroClientData;
         use raw_client::RawClient;
@@ -1900,6 +2115,7 @@ mod tests {
         // Without a committed buffer both fall back to the advertised output geometry.
         assert_eq!(surface_size(&surf_a), DEFAULT_SURFACE_SIZE);
 
+        state.eco.eco_enabled = true;
         let t0 = Instant::now();
         assert!(state.eco.should_send_frame(&surf_a.id(), false, t0));
         assert!(

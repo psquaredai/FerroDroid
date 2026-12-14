@@ -5,7 +5,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutMode {
-    /// Each Android instance is rendered in its own independent desktop window.
+    /// Show only the focused tile within this display window.
     SingleWindows,
     /// All active instances are tiled inside a unified command-center grid.
     #[default]
@@ -147,7 +147,7 @@ pub struct EcoModeConfig {
 impl Default for EcoModeConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             background_fps: 10,
             mute_when_unfocused: true,
             freeze_when_hidden: false,

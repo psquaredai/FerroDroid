@@ -2,7 +2,7 @@ use ferrodroid_core::{guard, wayland};
 
 use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use ferrodroid_compositor::winit_host::{CompositorConfig, run_compositor_with_daemon};
+use ferrodroid_compositor::winit_host::{CompositorConfig, run_compositor_with_paths};
 use ferrodroid_core::{
     CheckStatus, DaemonRequest, DaemonResponse, DevicePreset, DiagnosticReport, FerroPaths,
     InstanceState, LayoutMode,
@@ -71,7 +71,7 @@ enum Command {
         /// Target FPS for the focused instance.
         #[arg(long, default_value_t = 60)]
         fps: u32,
-        /// Eco-Mode background FPS cap for unfocused tiles (toggle with F10).
+        /// Background FPS cap when Eco is enabled with F10. Eco starts off.
         #[arg(long, default_value_t = 10)]
         eco_fps: u32,
     },
@@ -306,7 +306,7 @@ async fn main() -> Result<()> {
                     EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
                 )
                 .init();
-            run_compositor_with_daemon(
+            run_compositor_with_paths(
                 CompositorConfig {
                     socket_name,
                     initial_mode: mode.into(),
@@ -314,6 +314,7 @@ async fn main() -> Result<()> {
                     eco_background_fps: eco_fps,
                 },
                 socket,
+                paths,
             )
         }
         Command::Image { action } => handle_image(action, &paths),
@@ -710,8 +711,19 @@ async fn handle_instance(action: InstanceCommand, paths: &FerroPaths, socket: &P
                 (Some(explicit), false) => DisplayTarget::Explicit(explicit),
                 (None, false) => DisplayTarget::Compositor(&compositor),
             };
-            let display =
-                wayland::resolve_display(target, wayland::runtime_dir_from_env().as_deref())?;
+            let runtime = wayland::runtime_dir_from_env();
+            // The compositor takes an exclusive lease before closing. Multiple
+            // CLI starts may still share a grid while it is open.
+            let _launch_lock = if let DisplayTarget::Compositor(name) = target {
+                let path = wayland::socket_path(runtime.as_deref(), name)?;
+                let file = wayland::display_lock_file(&path)?;
+                file.try_lock_shared()
+                    .map_err(|e| anyhow!("Display is busy or closing: {e}"))?;
+                Some(file)
+            } else {
+                None
+            };
+            let display = wayland::resolve_display(target, runtime.as_deref())?;
             match &display {
                 Some(sock) => println!(
                     "Attaching `{}` to Wayland socket {}",
