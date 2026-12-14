@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     io::{self, Read},
     os::unix::net::UnixStream,
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -49,14 +49,14 @@ fn fetch(display: &Path) -> io::Result<Images> {
 pub struct Previews {
     pub enabled: bool,
     textures: HashMap<u32, TextureHandle>,
-    request: mpsc::SyncSender<String>,
+    request: mpsc::SyncSender<Vec<PathBuf>>,
     result: mpsc::Receiver<Images>,
     next: Instant,
     last: Option<Instant>,
 }
 
 fn running_pid(snap: &UiSnapshot, id: &str) -> Option<u32> {
-    if !snap.daemon_online || !snap.compositor_online || !snap.status_available {
+    if !snap.daemon_online || !snap.display_online_for(id) || !snap.status_available {
         return None;
     }
     let live = snap.live_status.get(id)?;
@@ -65,16 +65,17 @@ fn running_pid(snap: &UiSnapshot, id: &str) -> Option<u32> {
 
 impl Previews {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (request, rx) = mpsc::sync_channel::<String>(1);
+        let (request, rx) = mpsc::sync_channel::<Vec<PathBuf>>(1);
         let (tx, result) = mpsc::sync_channel(1);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            for socket in rx {
-                let batch =
-                    wayland::socket_path(wayland::runtime_dir_from_env().as_deref(), &socket)
-                        .ok()
-                        .and_then(|path| fetch(&path).ok())
-                        .unwrap_or_default();
+            for displays in rx {
+                let mut batch = Images::new();
+                for display in displays {
+                    if let Ok(images) = fetch(&display) {
+                        batch.extend(images);
+                    }
+                }
                 if tx.send(batch).is_err() {
                     break;
                 }
@@ -135,7 +136,22 @@ impl Previews {
             self.textures.clear();
         }
         if now >= self.next {
-            let _ = self.request.try_send(socket.to_owned());
+            let shared =
+                wayland::socket_path(wayland::runtime_dir_from_env().as_deref(), socket).ok();
+            let mut displays: Vec<_> = snap
+                .live_status
+                .values()
+                .filter(|g| g.state == InstanceState::Running && snap.display_online_for(&g.id))
+                .filter_map(|g| {
+                    snap.profile_displays
+                        .get(&g.id)
+                        .cloned()
+                        .or_else(|| shared.clone())
+                })
+                .collect();
+            displays.sort();
+            displays.dedup();
+            let _ = self.request.try_send(displays);
             self.next = now + INTERVAL;
         }
         ctx.request_repaint_after(self.next.saturating_duration_since(now));

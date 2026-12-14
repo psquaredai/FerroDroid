@@ -1,3 +1,4 @@
+pub mod setup;
 use anyhow::{Context, Result, anyhow};
 use ferrodroid_core::{
     DevicePreset, FerroPaths, InstanceConfig, LayoutMode,
@@ -9,6 +10,7 @@ use ferrodroid_core::{
     guard::{self, RpcFailure},
     wayland,
 };
+use ferrodroid_images::game_profile::GameProfile;
 use ferrodroid_images::{
     ImageChannel, ImageManifest, ImageStore, InstanceStore, TemplateManifest, TemplateStore,
     download_lineage_image, install_libhoudini_overlay, install_libndk_overlay,
@@ -30,6 +32,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct CompositorSettings {
     pub socket_name: String,
     pub mode: LayoutMode,
+    pub separate: bool,
     pub focused_fps: u32,
     pub eco_fps: u32,
 }
@@ -39,6 +42,7 @@ impl Default for CompositorSettings {
         Self {
             socket_name: wayland::DEFAULT_COMPOSITOR_SOCKET.into(),
             mode: LayoutMode::MultiGrid,
+            separate: false,
             focused_fps: 60,
             eco_fps: 10,
         }
@@ -75,9 +79,20 @@ pub enum UiAction {
     Refresh,
     StartDaemon,
     OpenCompositor(CompositorSettings),
+    SetupGame {
+        profile: &'static GameProfile,
+        action: setup::Setup,
+        compositor: CompositorSettings,
+    },
     StartInstances {
         ids: Vec<String>,
+        game: Option<(String, &'static GameProfile)>,
         compositor: CompositorSettings,
+    },
+    OpenGame {
+        id: String,
+        template: String,
+        profile: &'static GameProfile,
     },
     StopInstance {
         id: String,
@@ -94,6 +109,7 @@ pub enum UiAction {
         source_instance: String,
         description: String,
         overwrite: bool,
+        stop_pid: Option<u32>,
     },
     UpdateGame(GameUpdate),
     DeleteTemplate(String),
@@ -111,8 +127,10 @@ pub struct UiSnapshot {
     pub daemon_pid: Option<u32>,
     pub daemon_version: Option<String>,
     pub compositor_online: bool,
+    pub profile_displays: HashMap<String, PathBuf>,
     pub has_arm64_overlay: bool,
     pub instances: Vec<InstanceConfig>,
+    pub source_games: HashMap<String, Vec<String>>,
     pub live_status: HashMap<String, InstanceStatus>,
     pub templates: Vec<TemplateManifest>,
     pub images: Vec<ImageManifest>,
@@ -138,6 +156,25 @@ impl UiSnapshot {
             }
             None => {}
         }
+    }
+
+    pub fn display_online_for(&self, id: &str) -> bool {
+        if self
+            .live_status
+            .get(id)
+            .and_then(|g| g.wayland_socket.as_deref())
+            .and_then(|socket| Path::new(socket).file_name()?.to_str())
+            .and_then(wayland::window_profile)
+            .is_some()
+        {
+            self.profile_displays.contains_key(id)
+        } else {
+            self.compositor_online
+        }
+    }
+
+    pub fn any_display_online(&self) -> bool {
+        self.compositor_online || !self.profile_displays.is_empty()
     }
 
     pub fn can_start(&self, id: &str) -> bool {
@@ -229,6 +266,9 @@ impl BackendBridge {
                 match rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(action) => {
                         if let UiAction::OpenCompositor(ref cs)
+                        | UiAction::SetupGame {
+                            compositor: ref cs, ..
+                        }
                         | UiAction::StartInstances {
                             compositor: ref cs, ..
                         } = action
@@ -240,6 +280,7 @@ impl BackendBridge {
                             UiAction::Refresh
                                 | UiAction::CaptureTemplate { .. }
                                 | UiAction::UpdateGame(_)
+                                | UiAction::SetupGame { .. }
                                 | UiAction::SaveInstanceConfig(_)
                         );
                         handle_action(action, &worker_paths, &socket_name, &worker_state, &ctx);
@@ -343,6 +384,22 @@ fn handle_action(
             }
             set_busy(state, None, ctx);
         }
+        UiAction::SetupGame {
+            profile,
+            action,
+            compositor,
+        } => {
+            set_busy(state, Some(format!("Preparing {}…", profile.name)), ctx);
+            match setup::run(paths, &compositor, profile, action) {
+                Ok(msg) => set_banner(state, false, msg),
+                Err(err) => set_banner(
+                    state,
+                    true,
+                    format!("{} setup failed: {err:#}", profile.name),
+                ),
+            }
+            set_busy(state, None, ctx);
+        }
         UiAction::OpenCompositor(cs) => {
             set_busy(
                 state,
@@ -359,7 +416,57 @@ fn handle_action(
             }
             set_busy(state, None, ctx);
         }
-        UiAction::StartInstances { ids, compositor } => {
+        UiAction::OpenGame {
+            id,
+            template,
+            profile,
+        } => {
+            let result = (|| -> Result<()> {
+                let config = InstanceStore::new(paths.clone()).load(&id)?;
+                anyhow::ensure!(
+                    config.data_template.as_ref() == Some(&template),
+                    "Profile changed"
+                );
+                let tpl = TemplateStore::new(paths.clone()).get(&template)?;
+                let socket = paths.daemon_socket();
+                let DaemonResponse::InstanceStatus { instance } = send_daemon_request(
+                    &socket,
+                    &DaemonRequest::GetStatus {
+                        instance_id: id.clone(),
+                    },
+                )?
+                else {
+                    anyhow::bail!("Cannot confirm profile state")
+                };
+                anyhow::ensure!(
+                    instance.id == id
+                        && instance.state == InstanceState::Running
+                        && instance.recovery.is_none(),
+                    "Profile is not running"
+                );
+                open_game(
+                    &socket,
+                    &id,
+                    instance.metrics.pid,
+                    profile,
+                    tpl.installer_sha256
+                        .as_deref()
+                        .map_or(Launch::Play, Launch::Library),
+                )
+            })();
+            if let Err(e) = result {
+                set_banner(
+                    state,
+                    true,
+                    format!("Could not open {}: {e:#}", profile.name),
+                );
+            }
+        }
+        UiAction::StartInstances {
+            ids,
+            compositor,
+            game,
+        } => {
             if ids.is_empty() {
                 set_banner(state, true, "Select at least one instance to start.");
                 return;
@@ -370,17 +477,8 @@ fn handle_action(
                 ctx,
             );
 
-            // Auto-ensure compositor is running first so every started Android container attaches cleanly.
-            let wayland_sock = match ensure_compositor_running(&compositor) {
-                Ok(sock) => Some(sock.to_string_lossy().into_owned()),
-                Err(err) => {
-                    set_banner(state, true, format!("Could not launch compositor: {err}"));
-                    set_busy(state, None, ctx);
-                    return;
-                }
-            };
-
             let store = InstanceStore::new(paths.clone());
+            let mut games = Vec::new();
             let tally = launch_each(&ids, |i, id| {
                 set_busy(
                     state,
@@ -391,14 +489,57 @@ fn handle_action(
                     Ok(cfg) => cfg,
                     Err(err) => return Outcome::Failed(err.to_string()),
                 };
+                if let Some((template, _)) = &game
+                    && cfg.data_template.as_ref() != Some(template)
+                {
+                    return Outcome::Failed("Profile template changed. Refresh and retry.".into());
+                }
+                let (display, _launch_lock) = match ensure_instance_display(&compositor, id) {
+                    Ok(path) => path,
+                    Err(err) => {
+                        return Outcome::Failed(format!("Could not launch display: {err:#}"));
+                    }
+                };
+                let template = cfg.data_template.clone();
                 let result = guard::rpc_call(
                     &paths.daemon_socket(),
                     &DaemonRequest::StartInstance {
                         config: cfg,
-                        wayland_socket: wayland_sock.clone(),
+                        wayland_socket: Some(display.to_string_lossy().into_owned()),
                     },
                     Some(START_TIMEOUT),
                 );
+                if let Some(template) = template
+                    && let Ok(DaemonResponse::InstanceStatus { instance }) = &result
+                    && instance.state == InstanceState::Running
+                    && instance.id == id
+                {
+                    let socket = paths.daemon_socket();
+                    let id = id.to_owned();
+                    let pid = instance.metrics.pid;
+                    let requested = game.as_ref().map(|(_, profile)| *profile);
+                    let templates = TemplateStore::new(paths.clone());
+                    // Read after boot, when the mounted layer cannot be replaced.
+                    games.push(std::thread::spawn(move || {
+                        let result = (|| -> Result<()> {
+                            let tpl = templates.get(&template)?;
+                            if let Some(hash) = &tpl.installer_sha256 {
+                                let profile =
+                                    tpl.single_game().context("Unsupported game installer")?;
+                                anyhow::ensure!(
+                                    requested.is_none_or(|g| g.package == profile.package),
+                                    "Game installation changed"
+                                );
+                                open_game(&socket, &id, pid, profile, Launch::Library(hash))
+                            } else if let Some(profile) = requested {
+                                open_game(&socket, &id, pid, profile, Launch::Play)
+                            } else {
+                                Ok(())
+                            }
+                        })();
+                        result.map_err(|e| format!("{id}: {e}"))
+                    }));
+                }
                 let outcome = classify_start(result);
                 if matches!(outcome, Outcome::Confirmed(_)) && i + 1 < ids.len() {
                     std::thread::sleep(Duration::from_millis(800));
@@ -406,15 +547,36 @@ fn handle_action(
                 outcome
             });
 
-            let mode = match compositor.mode {
-                LayoutMode::MultiGrid => "Multi-Grid",
-                LayoutMode::SingleWindows => "Single Window",
+            let hint = if compositor.separate {
+                "in separate windows. Move and resize each window to arrange your profiles."
+            } else {
+                "in the shared display. Press F9 to switch between grid and single view."
             };
-            let (is_error, msg) = tally.summary(
-                ids.len(),
-                &format!("into {mode} — press F7 Audio, F8 Sync, F9 Grid/Single."),
-            );
+            let (is_error, msg) = tally.summary(ids.len(), hint);
             set_banner(state, is_error, msg);
+            if !games.is_empty() {
+                // Keep stop and overload controls responsive during Android boot.
+                let state = Arc::clone(state);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let errors: Vec<_> = games
+                        .into_iter()
+                        .filter_map(|job| {
+                            job.join()
+                                .unwrap_or_else(|_| Err("Game launch interrupted".into()))
+                                .err()
+                        })
+                        .collect();
+                    if !errors.is_empty() {
+                        set_banner(
+                            &state,
+                            true,
+                            format!("Could not open game. {}", errors.join(" | ")),
+                        );
+                        ctx.request_repaint();
+                    }
+                });
+            }
             set_busy(state, None, ctx);
         }
         UiAction::StopInstance { id, force } => {
@@ -596,7 +758,28 @@ fn handle_action(
             source_instance,
             description,
             overwrite,
+            stop_pid,
         } => {
+            if source_instance == setup::STORE {
+                set_banner(
+                    state,
+                    true,
+                    "Open Game library to import only the game APKs.",
+                );
+                return;
+            }
+            if let Some(pid) = stop_pid {
+                set_busy(
+                    state,
+                    Some(format!("Stopping `{source_instance}` before capture…")),
+                    ctx,
+                );
+                if let Err(err) = stop_for_capture(paths, &source_instance, pid) {
+                    set_banner(state, true, format!("Capture cancelled: {err}"));
+                    set_busy(state, None, ctx);
+                    return;
+                }
+            }
             set_busy(
                 state,
                 Some(format!(
@@ -744,6 +927,16 @@ fn refresh_snapshot(paths: &FerroPaths, socket_name: &str, state: &Arc<Mutex<UiS
     let img_store = ImageStore::new(paths.clone());
 
     let instances = inst_store.list().unwrap_or_default();
+    let source_games = instances
+        .iter()
+        .filter(|i| i.data_template.is_none())
+        .filter_map(|i| {
+            let games =
+                ferrodroid_images::template_store::installed_games(&paths.instance_data_dir(&i.id))
+                    .ok()?;
+            (!games.is_empty()).then(|| (i.id.clone(), games))
+        })
+        .collect();
     let templates = tpl_store.list().unwrap_or_default();
     let images = img_store.list_images().unwrap_or_default();
 
@@ -758,6 +951,17 @@ fn refresh_snapshot(paths: &FerroPaths, socket_name: &str, state: &Arc<Mutex<UiS
     let compositor_online = wayland_socket_path(socket_name)
         .map(|sock| wayland::probe_socket(&sock).is_ok())
         .unwrap_or(false);
+    let mut profile_displays = HashMap::new();
+    if let Some(guard::DaemonView::Online(guests)) = &view {
+        for guest in guests {
+            if guard::is_active(guest.state)
+                && let Some(path) = profile_display(guest)
+                && wayland::probe_socket(&path).is_ok()
+            {
+                profile_displays.insert(guest.id.clone(), path);
+            }
+        }
+    }
     let has_arm64_overlay = paths.overlays_dir().join("libhoudini").exists()
         || paths.overlays_dir().join("libndk_translation").exists();
 
@@ -767,8 +971,10 @@ fn refresh_snapshot(paths: &FerroPaths, socket_name: &str, state: &Arc<Mutex<UiS
         g.daemon_pid = daemon_pid;
         g.daemon_version = daemon_version;
         g.compositor_online = compositor_online;
+        g.profile_displays = profile_displays;
         g.has_arm64_overlay = has_arm64_overlay;
         g.instances = instances;
+        g.source_games = source_games;
         g.templates = templates;
         g.images = images;
         g.last_refresh = Some(Instant::now());
@@ -953,8 +1159,36 @@ fn find_sibling_binary(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// Only contact preview sockets owned by our display naming scheme.
+fn profile_display(status: &InstanceStatus) -> Option<PathBuf> {
+    let path = wayland_socket_path(&wayland::profile_socket(&status.id).ok()?).ok()?;
+    (Path::new(status.wayland_socket.as_deref()?) == path).then_some(path)
+}
+
 fn wayland_socket_path(socket_name: &str) -> Result<PathBuf> {
     wayland::socket_path(wayland::runtime_dir_from_env().as_deref(), socket_name)
+}
+
+impl CompositorSettings {
+    fn for_instance(&self, id: &str) -> Result<Self> {
+        let mut settings = self.clone();
+        if self.separate {
+            settings.socket_name = wayland::profile_socket(id)?;
+            settings.mode = LayoutMode::SingleWindows;
+        }
+        Ok(settings)
+    }
+}
+
+fn ensure_instance_display(
+    settings: &CompositorSettings,
+    id: &str,
+) -> Result<(PathBuf, std::fs::File)> {
+    let settings = settings.for_instance(id)?;
+    let path = wayland_socket_path(&settings.socket_name)?;
+    let lease = wayland::try_display_lock(&path)
+        .context("Display is starting or closing. Retry in a moment.")?;
+    Ok((ensure_compositor_running(&settings)?, lease))
 }
 
 fn ensure_compositor_running(settings: &CompositorSettings) -> Result<PathBuf> {
@@ -970,7 +1204,7 @@ fn ensure_compositor_running(settings: &CompositorSettings) -> Result<PathBuf> {
     };
 
     info!(bin = %cli_bin.display(), socket = %settings.socket_name, "spawning FerroDroid compositor");
-    Command::new(&cli_bin)
+    let mut child = Command::new(&cli_bin)
         .args([
             "compositor",
             "--socket-name",
@@ -988,6 +1222,10 @@ fn ensure_compositor_running(settings: &CompositorSettings) -> Result<PathBuf> {
         .spawn()
         .with_context(|| format!("failed to spawn `{}`", cli_bin.display()))?;
 
+    // Reap each display process once its profile has stopped.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     for _ in 0..30 {
         std::thread::sleep(Duration::from_millis(120));
         if wayland::probe_socket(&sock).is_ok() {
@@ -1012,6 +1250,122 @@ fn spawn_daemon_pkexec(paths: &FerroPaths) -> Result<()> {
         .spawn()
         .with_context(|| format!("failed to launch pkexec {}", daemon_bin.display()))?;
     Ok(())
+}
+
+const LAUNCH_SCRIPT: &str = include_str!("bridge/launch.sh");
+
+enum Launch<'a> {
+    Play,
+    Store,
+    Install(&'a str),
+    Library(&'a str),
+}
+
+/// Run the wait inside the newly started guest. Stopping that Android
+/// namespace also cancels the pending launch, even if its ID is reused.
+fn open_game(
+    socket: &Path,
+    id: &str,
+    pid: Option<u32>,
+    profile: &GameProfile,
+    launch: Launch<'_>,
+) -> Result<()> {
+    let (mode, argument) = match launch {
+        Launch::Play => ("play", ""),
+        Launch::Store => ("store", ""),
+        Launch::Install(dir) => ("install", dir),
+        Launch::Library(hash) => ("library", hash),
+    };
+    let script = LAUNCH_SCRIPT;
+    let req = DaemonRequest::Exec {
+        instance_id: id.into(),
+        args: [
+            "/system/bin/sh",
+            "-c",
+            script,
+            "launch",
+            &profile.package,
+            &profile.activity,
+            mode,
+            argument,
+        ]
+        .map(String::from)
+        .into(),
+    };
+    // Android init may still be mounting /system. Only retry if the shell
+    // itself never ran, and only for the same running guest.
+    let mut reply = guard::rpc_call(socket, &req, Some(START_TIMEOUT))?;
+    for _ in 0..10 {
+        if !matches!(&reply, DaemonResponse::ExecOutput { exit_code: 127, stderr, .. }
+            if stderr.contains("failed to execute /system/bin/sh"))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let check = DaemonRequest::GetStatus {
+            instance_id: id.into(),
+        };
+        anyhow::ensure!(
+            matches!(send_daemon_request(socket, &check)?,
+            DaemonResponse::InstanceStatus { instance } if instance.id == id
+                && instance.state == InstanceState::Running && pid.is_some() && instance.metrics.pid == pid),
+            "Profile stopped or restarted during boot"
+        );
+        reply = guard::rpc_call(socket, &req, Some(START_TIMEOUT))?;
+    }
+    match reply {
+        DaemonResponse::ExecOutput {
+            exit_code: 0,
+            stdout,
+            stderr,
+        } if stdout.contains("Starting: Intent")
+            && !stdout.contains("Error")
+            && !stderr.contains("Error") =>
+        {
+            Ok(())
+        }
+        DaemonResponse::ExecOutput {
+            exit_code: 125,
+            stdout,
+            stderr,
+        } => Err(anyhow!(
+            "Android could not install {}: {} {}",
+            profile.name,
+            stdout.trim(),
+            stderr.trim()
+        )),
+        DaemonResponse::ExecOutput { exit_code: 124, .. } => Err(anyhow!(
+            "Android or {} was not ready after 90 seconds",
+            profile.name
+        )),
+        DaemonResponse::Error { message } => Err(anyhow!(message)),
+        _ => Err(anyhow!(
+            "Android did not confirm the launch. Open the game in the profile."
+        )),
+    }
+}
+
+fn stop_for_capture(paths: &FerroPaths, id: &str, pid: u32) -> Result<()> {
+    let source = InstanceStore::new(paths.clone()).load(id)?;
+    let socket = paths.daemon_socket();
+    let current = send_daemon_request(&socket, &DaemonRequest::ListInstances)?;
+    anyhow::ensure!(
+        source.data_template.is_none()
+            && matches!(current, DaemonResponse::InstanceList { instances }
+            if instances.iter().any(|g| g.id == id && g.state == InstanceState::Running
+                && g.recovery.is_none() && g.metrics.pid == Some(pid))),
+        "Source changed. Check its status and reopen template capture."
+    );
+    let stop = DaemonRequest::StopInstance {
+        instance_id: id.into(),
+        force: false,
+    };
+    match classify_control(guard::rpc_call(&socket, &stop, Some(CONTROL_TIMEOUT))) {
+        Outcome::Confirmed(_) => Ok(()),
+        Outcome::Unknown(msg) | Outcome::Failed(msg) => {
+            Err(anyhow!("Could not confirm stop of `{id}`: {msg}"))
+        }
+    }
 }
 
 fn template_command(paths: &FerroPaths) -> Command {
@@ -1073,7 +1427,7 @@ fn run_template_capture_pkexec(
 fn pkexec_failure_message(code: Option<i32>, stderr: &str) -> String {
     let stderr = stderr.trim();
     match (code, stderr.is_empty()) {
-        (Some(126), true) => "authorization was dismissed or denied; nothing was changed".into(),
+        (Some(126), true) => "authorization was dismissed or denied".into(),
         (Some(127), true) => "pkexec could not run the ferrodroid CLI; nothing was changed".into(),
         (_, false) => stderr.to_string(),
         (Some(code), true) => format!("the operation exited with status {code} without output"),
@@ -1086,7 +1440,31 @@ mod tests {
     use super::*;
     use ferrodroid_core::{BackendKind, InstanceMetrics};
 
-    fn status(id: &str, state: InstanceState) -> InstanceStatus {
+    #[test]
+    fn separate_displays_are_stable_across_batch_order_and_do_not_replace_grid() {
+        let mut settings = CompositorSettings::default();
+        let grid = settings.for_instance("raid-1").unwrap();
+        assert_eq!(
+            grid.socket_name,
+            settings.for_instance("raid-2").unwrap().socket_name
+        );
+        settings.separate = true;
+        let a = settings.for_instance("raid-1").unwrap();
+        let b = settings.for_instance("raid-2").unwrap();
+        assert_ne!(a.socket_name, b.socket_name);
+        assert_ne!(a.socket_name, grid.socket_name);
+        assert_eq!(a.mode, LayoutMode::SingleWindows);
+        assert_eq!(wayland::window_profile(&a.socket_name), Some("raid-1"));
+        assert_eq!(
+            a.socket_name,
+            settings.for_instance("raid-1").unwrap().socket_name
+        );
+        assert_eq!(settings.socket_name, grid.socket_name);
+        assert!(settings.for_instance("../escape").is_err());
+        assert!(wayland::window_profile("fd-win-../../foo").is_none());
+    }
+
+    pub(super) fn status(id: &str, state: InstanceState) -> InstanceStatus {
         InstanceStatus {
             id: id.into(),
             name: id.into(),

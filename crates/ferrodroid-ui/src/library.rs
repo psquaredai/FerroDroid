@@ -10,8 +10,19 @@ impl FerroDroidApp {
     pub(super) fn launch(&mut self, ids: Vec<String>) {
         self.dispatch(UiAction::StartInstances {
             ids,
+            game: None,
             compositor: self.compositor.clone(),
         });
+    }
+
+    pub(super) fn window_choice(&mut self, ui: &mut egui::Ui) {
+        if ui.checkbox(&mut self.compositor.separate, "Separate windows")
+            .on_hover_text("Next launch: one window per profile. KDE Plasma remembers the monitor, position and size. Uncheck for one shared display.")
+            .changed()
+        {
+            self.groups.separate_windows = self.compositor.separate;
+            self.persist();
+        }
     }
 
     pub(super) fn persist(&mut self) {
@@ -285,13 +296,13 @@ impl FerroDroidApp {
                         });
                     }
                 }
+                if dialogs::can_capture(snap, inst) && ui.button("Capture template…").clicked() {
+                    self.capture_from(snap, Some(id));
+                }
                 if state == InstanceState::Stopped && (!snap.daemon_online || snap.status_available)
                 {
                     if ui.button("Settings").clicked() {
                         self.editing_instance = Some(inst.clone());
-                    }
-                    if inst.data_template.is_none() && ui.button("Capture template…").clicked() {
-                        self.capture_from(snap, Some(id));
                     }
                     if ui.add(danger_action("Delete instance…")).clicked() {
                         self.confirm_delete_instance = Some(id.clone());
@@ -349,7 +360,8 @@ impl FerroDroidApp {
                                 ..Default::default()
                             };
                         }
-                        if !snap.compositor_online
+                        if !self.compositor.separate
+                            && !snap.compositor_online
                             && ui
                                 .add_enabled(ready, secondary_action("Open display"))
                                 .clicked()
@@ -358,6 +370,7 @@ impl FerroDroidApp {
                         }
                     });
                 });
+                self.window_choice(ui);
                 ui.add_space(6.);
                 // Recovery records can outlive the local instance configuration.
                 for guest in snap.live_status.values() {
@@ -577,10 +590,7 @@ impl FerroDroidApp {
     pub(super) fn templates(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
         let frame = egui::Frame::NONE.inner_margin(egui::Margin::symmetric(30, 24));
         frame.show(ui, |ui| {
-            let has_source = snap
-                .instances
-                .iter()
-                .any(|i| i.data_template.is_none() && dialogs::stopped(snap, &i.id));
+            let has_source = snap.instances.iter().any(|i| dialogs::can_capture(snap, i));
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Shared templates").font(bold(26.)));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -589,7 +599,7 @@ impl FerroDroidApp {
                             has_source && snap.busy_message.is_none(),
                             primary_cta("+ Capture template"),
                         )
-                        .on_disabled_hover_text("Stop a standalone instance before capturing it.")
+                        .on_disabled_hover_text("Choose a running or stopped standalone instance.")
                         .clicked()
                     {
                         self.capture_from(snap, None);
@@ -603,7 +613,10 @@ impl FerroDroidApp {
             ui.add_space(6.);
             for (step, copy) in [
                 ("1", "Install and update the game in a standalone instance."),
-                ("2", "Stop it before signing in, then capture a template."),
+                (
+                    "2",
+                    "Press F6 in the game window or choose Capture template.",
+                ),
                 (
                     "3",
                     "Choose Create profiles and sign in separately in each one.",
@@ -639,7 +652,10 @@ impl FerroDroidApp {
                         };
                     }
                 } else if !has_source {
-                    ui.colored_label(TEXT_MUTED, "Stop a standalone instance to enable capture.");
+                    ui.colored_label(
+                        TEXT_MUTED,
+                        "Wait for a standalone instance to become available.",
+                    );
                 }
             }
             for tpl in &snap.templates {
@@ -660,12 +676,25 @@ impl FerroDroidApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(&tpl.name).font(bold(18.)));
                         ui.colored_label(ACCENT_AMBER, snap.disk.template(&tpl.name));
-                        if tpl.sanitized_identity {
+                        if tpl.installer_sha256.is_some() {
+                            status_pill(ui, "Installer only", STATUS_ONLINE);
+                        } else if tpl.sanitized_identity {
                             status_pill(ui, "Identity cleanup applied", STATUS_ONLINE);
                         } else {
                             status_pill(ui, "May include logins", STATUS_ECO);
                         }
                     });
+                    for game in tpl.games() {
+                        ui.colored_label(
+                            TEXT_SECONDARY,
+                            format!("{}  ·  {}", game.name, game.status.label()),
+                        )
+                        .on_hover_text(
+                            game.player_id
+                                .as_deref()
+                                .unwrap_or("Player ID location not verified"),
+                        );
+                    }
                     if !tpl.description.is_empty() {
                         ui.label(&tpl.description);
                     }
@@ -684,7 +713,38 @@ impl FerroDroidApp {
                         )
                         .on_hover_text(&dependents);
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for game in tpl
+                            .games()
+                            .filter(|_| tpl.sanitized_identity && !deps.is_empty())
+                        {
+                            let ids: Vec<_> = deps
+                                .iter()
+                                .filter(|id| snap.can_start(id) && snap.recovery(id).is_none())
+                                .map(|id| id.to_string())
+                                .collect();
+                            let label = format!("Launch {} ({})", game.name, ids.len());
+                            if ui
+                                .add_enabled(
+                                    !ids.is_empty() && snap.busy_message.is_none(),
+                                    primary_cta(&label),
+                                )
+                                .on_hover_text(format!(
+                                    "Open {} in all stopped profiles on this template.",
+                                    game.name
+                                ))
+                                .on_disabled_hover_text(
+                                    "Start the engine and check for stopped profiles.",
+                                )
+                                .clicked()
+                            {
+                                self.dispatch(UiAction::StartInstances {
+                                    ids,
+                                    compositor: self.compositor.clone(),
+                                    game: Some((tpl.name.clone(), game)),
+                                });
+                            }
+                        }
                         if ui
                             .add_enabled(
                                 snap.busy_message.is_none(),
@@ -711,8 +771,16 @@ impl FerroDroidApp {
                                 open: true,
                                 ..Default::default()
                             };
+                            if let Some(game) = tpl.single_game() {
+                                self.create_form.apply_game(game);
+                            }
                         }
-                        if ui
+                        if tpl.installer_sha256.is_some() {
+                            if ui.add(secondary_action("Manage in library")).clicked() {
+                                self.tab = NavTab::Games;
+                                self.games.package = tpl.game_packages[0].clone();
+                            }
+                        } else if ui
                             .add_enabled(
                                 !deps.is_empty()
                                     && tpl.sanitized_identity
@@ -729,13 +797,10 @@ impl FerroDroidApp {
                                     name: tpl.name.clone(),
                                     source: source.clone(),
                                     profiles: deps.iter().map(|id| id.to_string()).collect(),
-                                    package: if tpl.name.starts_with("epic7")
-                                        || tpl.description.to_lowercase().contains("epic seven")
-                                    {
-                                        dialogs::EPIC_SEVEN.into()
-                                    } else {
-                                        String::new()
-                                    },
+                                    package: tpl
+                                        .single_game()
+                                        .map(|g| g.package.clone())
+                                        .unwrap_or_default(),
                                 },
                                 false,
                             ));

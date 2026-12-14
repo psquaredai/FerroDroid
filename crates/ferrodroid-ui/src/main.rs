@@ -1,6 +1,7 @@
 mod assets;
 mod bridge;
 mod dialogs;
+mod games;
 mod groups;
 mod home;
 mod library;
@@ -16,7 +17,10 @@ use egui::{Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use ferrodroid_core::{
     DevicePreset, InstanceConfig, LayoutMode, backend::InstanceState, doctor::CheckStatus,
 };
-use ferrodroid_images::ImageChannel;
+use ferrodroid_images::{
+    ImageChannel,
+    game_profile::{self, GameProfile},
+};
 use preview::Previews;
 
 use theme::*;
@@ -24,6 +28,7 @@ use theme::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum NavTab {
     Home,
+    Games,
     Instances,
     Templates,
     Settings,
@@ -63,6 +68,14 @@ impl Default for CreateFormState {
     }
 }
 
+impl CreateFormState {
+    fn apply_game(&mut self, game: &GameProfile) {
+        self.arm_bridge.clone_from(&game.arm_bridge);
+        self.cpu_quota = game.cpu_percent;
+        self.ram_max_mb = game.ram_mb;
+    }
+}
+
 #[derive(Default)]
 struct CaptureFormState {
     open: bool,
@@ -76,6 +89,7 @@ struct FerroDroidApp {
     bridge: BackendBridge,
     previews: Previews,
     tab: NavTab,
+    games: games::Library,
     groups: Groups,
     editor: Option<GroupEditor>,
     message: Option<String>,
@@ -85,6 +99,7 @@ struct FerroDroidApp {
     compositor: CompositorSettings,
     create_form: CreateFormState,
     capture_form: CaptureFormState,
+    capture_pid: Option<u32>,
     game_update: Option<(bridge::GameUpdate, bool)>,
     editing_instance: Option<InstanceConfig>,
     confirm_delete_instance: Option<String>,
@@ -97,7 +112,14 @@ impl FerroDroidApp {
         apply_launcher_theme(&cc.egui_ctx);
         let previews = Previews::new(&cc.egui_ctx);
         let bridge = BackendBridge::spawn(cc.egui_ctx.clone());
-        Self::with_bridge(previews, bridge)
+        let mut app = Self::with_bridge(previews, bridge);
+        let mut args = std::env::args().skip(1);
+        match args.next().as_deref() {
+            Some("--capture-pid") => app.capture_pid = args.next().and_then(|s| s.parse().ok()),
+            Some("--library") => app.tab = NavTab::Games,
+            _ => {}
+        }
+        app
     }
 
     fn with_bridge(previews: Previews, bridge: BackendBridge) -> Self {
@@ -107,6 +129,10 @@ impl FerroDroidApp {
         };
         Self {
             did_auto_select: groups.is_some(),
+            compositor: CompositorSettings {
+                separate: groups.as_ref().is_some_and(|g| g.separate_windows),
+                ..Default::default()
+            },
             groups: groups.unwrap_or_default(),
             groups_read_only: message.is_some(),
             message,
@@ -116,9 +142,10 @@ impl FerroDroidApp {
             bridge,
             previews,
             tab: NavTab::Home,
-            compositor: CompositorSettings::default(),
+            games: Default::default(),
             create_form: CreateFormState::default(),
             capture_form: CaptureFormState::default(),
+            capture_pid: None,
             game_update: None,
             editing_instance: None,
             confirm_delete_instance: None,
@@ -187,6 +214,46 @@ impl FerroDroidApp {
             self.groups.quick_select(&snap.instances, count);
         }
 
+        if snap.last_refresh.is_some()
+            && let Some(pid) = self.capture_pid.take()
+        {
+            self.tab = NavTab::Templates;
+            let source = snap
+                .live_status
+                .values()
+                .find(|g| pid != 0 && g.metrics.pid == Some(pid));
+            match source {
+                Some(g) if g.id == bridge::setup::STORE => {
+                    self.tab = NavTab::Games;
+                    self.games.source = g.id.clone();
+                    if let Some([pkg]) = snap.source_games.get(&g.id).map(Vec::as_slice) {
+                        self.games.package = pkg.clone();
+                    }
+                    self.message = Some("Choose Import game to share only the installer. Your Google account stays in play-store.".into());
+                }
+                Some(g)
+                    if snap
+                        .instances
+                        .iter()
+                        .any(|i| i.id == g.id && i.data_template.is_none()) =>
+                {
+                    self.capture_from(snap, Some(&g.id));
+                }
+                Some(g) => {
+                    self.message = Some(format!(
+                        "Use the original standalone instance for {}.",
+                        g.id
+                    ));
+                }
+                None => {
+                    self.message = Some(
+                        "Could not identify the focused instance. Choose a source in Templates."
+                            .into(),
+                    );
+                }
+            }
+        }
+
         let scale = (ctx.screen_rect().width() / 1240.).clamp(0.78, 1.16);
         self.navigation(ctx, snap, scale);
         self.previews.update(
@@ -208,6 +275,7 @@ impl FerroDroidApp {
                     .show(ui, |ui| {
                         match self.tab {
                             NavTab::Home => self.home(ui, snap, scale, height),
+                            NavTab::Games => self.game_library(ui, snap),
                             NavTab::Instances => self.instances(ui, snap),
                             NavTab::Templates => self.templates(ui, snap),
                             NavTab::Settings => self.render_settings_view(ui, snap),

@@ -1,6 +1,6 @@
 # FerroDroid
 
-FerroDroid runs several Android 13 instances side by side in one Wayland window on x86_64 Linux. Click a tile to control it. Press **F9** to switch between that tile and the full grid.
+FerroDroid runs Android 13 instances in a shared grid or in separate desktop windows on x86_64 Linux. In the grid, click a tile to control it. Press **F9** to switch between that tile and the full grid.
 
 You can install a game once, patch it and save the installation as a [template](#shared-templates) before signing in. Instances created from that template share the game files and keep their own changes.
 
@@ -29,7 +29,7 @@ Android runs in containers that share your Linux kernel. KVM is optional. The [t
 <details>
 <summary>Package names for Arch and CachyOS</summary>
 
-For the build, check for `base-devel`, `rust` (or a current rustup toolchain), `wayland`, `mesa`, `libdrm`, `libxkbcommon`, `libinput` and `seatd`. For runtime tools, check for `curl`, `unzip`, `iproute2`, an iptables provider, `dnsmasq`, `util-linux`, `polkit`, `wl-clipboard` and `libpulse`. If you use PipeWire, check that its PulseAudio compatibility service is running.
+For the build, check for `base-devel`, `rust` (or a current rustup toolchain), `wayland`, `mesa`, `libdrm`, `libxkbcommon`, `libinput`, `dbus` and `seatd`. For runtime tools, check for `curl`, `unzip`, `iproute2`, an iptables provider, `dnsmasq`, `util-linux`, `polkit`, `wl-clipboard` and `libpulse`. If you use PipeWire, check that its PulseAudio compatibility service is running.
 
 </details>
 
@@ -75,16 +75,33 @@ Stop all guests before replacing a translation layer. Shared images may stay mou
 
 </details>
 
+## Separate windows
+
+Select **Separate windows** in **Quick launch**, **Game library**, **All instances** or **Settings** before starting profiles. Each profile opens in its own window with its ID in the title. The launcher remembers this choice. Clear it to start profiles in the shared display again. Running guests keep their current display until you stop and relaunch them.
+
+On KDE Plasma 6, move and resize the windows normally. A temporary KWin script tracks each profile window and saves its monitor, position and size under `$FERRODROID_DATA/windows/<id>.json` (by default `~/.local/share/ferrodroid/windows/`). If a monitor is missing, the window opens within the available desktop. On other desktops or when KWin scripting is unavailable, the desktop chooses placement.
+
+**F6**, **F11** and **Ctrl+V** work in each window. **F7** through **F10** control the shared display only. Separate windows have independent input.
+
 ## Controls
 
-Click a tile in the **Android display window** to focus it. The title bar shows which modes are on. Before entering account details, check that it says `Sync: OFF`.
+- **Minimize** leaves Android and the game running.
+- **Close (X) on a separate window** stops that profile through the engine and closes its window. Save your progress first.
+- **Close (X) on the shared display** lists the profiles in that window. Choose **Stop and close** to stop them, or **Cancel** to keep playing. This also applies in the F9 single view. Other windows stay open. An empty display closes immediately.
+
+The confirmation dialog uses `kdialog` or `zenity`. If neither is installed, use **Stop** in the launcher. If shutdown fails, the window stays open. Check the remaining profiles in **All instances** before retrying.
+
+If the compositor process exits unexpectedly, stop the affected guests and start them again with a fresh display. Reopening the window alone cannot reconnect their mounted Wayland sockets.
+
+Click a tile in the **shared Android display window** to focus it. The title bar shows which modes are on. Before entering account details, check that it says `Sync: OFF`.
 
 | Key | Action |
 | --- | --- |
+| **F6** | Open template capture for the focused standalone instance |
 | **F7** | Cycle audio between the focused tile, all tiles and mute |
 | **F8** | Mirror touch gestures across tiles or return to individual input |
 | **F9** | Switch between the grid and the focused tile |
-| **F10** | Toggle Eco mode for background tiles. The default target is 10 FPS |
+| **F10** | Toggle Eco mode. It starts off. When enabled, it limits background tiles to 10 FPS by default |
 | **F11** | Toggle the built-in action RPG keymap. Turn it off for typing |
 | **Ctrl+V** | Type clipboard text into the focused Android field using the host keyboard layout |
 
@@ -111,14 +128,34 @@ The launcher saves groups and your last selection in `launcher-groups.toml` unde
 A template is a read-only copy of a stopped instance’s Android `/data` directory. OverlayFS gives each new guest a writable layer for its saves, caches and updates. If a guest patches a large file, its own copy can take up considerable space.
 
 > [!IMPORTANT]
-> **Capture the template before signing in.** FerroDroid removes selected Android identifiers and known Epic Seven profile files. Other apps may keep you signed in. Full clones and captures with `--keep-accounts` can copy logins. Keep the original data until you’ve checked access to each profile.
+> **Capture the template before signing in.** FerroDroid removes selected Android identifiers and known Epic Seven and RAID profile files. Other apps may keep you signed in. Full clones and captures with `--keep-accounts` can copy logins. Keep the original data until you’ve checked access to each profile.
 
-1. Install and patch the game in a standalone instance. Stop the instance at the login screen.
-2. Open **Templates → Capture template** or choose **Capture template…** from the stopped instance’s **…** menu. Check the source, name the template and click **Capture template**.
+1. Install and patch the game in a standalone instance. Finish the download and save your progress.
+2. Press **F6** in the game window or choose **Capture template…** from the instance’s **…** menu. Check the source and name. **Stop & capture template** stops a running source before the PolicyKit prompt. The source stays stopped even if you cancel authorization. For a stopped source, click **Capture template**.
 3. Choose **Create profiles…** on the template. Check the name prefix and number of guests, then click **Create** or **Create 4 instances** for a batch of four.
 4. In **All instances**, click **Clear**, select the new guests and click **Launch**. Check for `Sync: OFF` in the display title bar before signing in to each guest separately.
 
-### Patch a game once for all profiles
+### Game library and Google Play
+
+Open **Game library** in the sidebar or start `ferrodroid-ui --library`. Select a game, open **Google Play** and sign in inside the dedicated Android instance with input sync off. Finish installing the game, leave that instance running and click **Import game**. You can also start a standalone instance that already has the game.
+
+Choose **+ Create profiles** on the installer, then **Launch** or **Launch selected**. The shared installer contains only the APKs Android lists for this package. Android installs them into each player's private storage at first launch. In-game downloads and logins are separate. Check the game's terms and entitlement requirements before use.
+
+For updates, patch the app in the source, stop the players on that installation and choose **Update game**. Each profile applies the update the next time it starts through the launcher. Older templates appear separately as **Full capture** and keep their original update workflow. [Library setup and TOML reference](docs/game-profiles.md).
+
+| Game | Profile | Test coverage |
+| --- | --- | --- |
+| Epic Seven | [epic7](crates/ferrodroid-images/game-profiles/epic7.toml) | Separate IDs observed after Android restart |
+| RAID: Shadow Legends | [raid](crates/ferrodroid-images/game-profiles/raid.toml) | Four distinct local game user IDs observed |
+| Summoners War: Sky Arena | [summoners-war](crates/ferrodroid-images/game-profiles/summoners-war.toml) | Experimental. Live game launch unverified |
+
+### RAID: Shadow Legends with a full capture
+
+With RAID installed, the launcher suggests `raid-base`. Cleanup removes the local RAID profile, WebView data and dynamic files from the staged copy. It retains the APK, OBBs, Unity bundles, sound packs, bundle metadata and static data recognized in RAID 12. The original instance keeps its data. A later game version may download additional files.
+
+Check one fresh profile for an independent player ID before using more. On a newly captured, cleaned RAID template, **Launch RAID (n)** starts all **n** stopped profiles belonging to that template and opens the game after Android boots. For a smaller selection, use **Game library → RAID** and check the players to launch. Existing profiles keep their current logins.
+
+### Patch a full capture for all its profiles
 
 Keep the original standalone instance for updates. **Update game…** replaces the whole shared Android data template from that source. It works with templates captured with identity cleanup. Keep the source signed out of all accounts.
 
@@ -127,7 +164,7 @@ Keep the original standalone instance for updates. **Update game…** replaces t
 3. Check the profile list and Android package ID. For Epic Seven, use `com.stove.epic7.google`. Confirm that the download finished and the source is signed out, then click **Update 4 profiles** for a group of four. Approve the PolicyKit prompt.
 4. Wait for the result before starting any instances. If the template was published but a profile failed, keep the profiles stopped, fix the reported error and repeat step 3.
 
-The update clears cached data for the selected package and removes profile copies of the APK, matching OBB files and Epic Seven resources when the new template has replacements. Private saves and guest-only resources stay in each profile. Games may still download extra files, especially if they store patches alongside saves. [Testing with real Android profiles](ROADMAP.md#1-fix-before-the-alpha) is still on the pre-alpha checklist.
+The update clears cached data for the selected package and removes profile copies of the APK, matching OBB files, RAID assets and Epic Seven resources when the new template has replacements. Private saves and guest-only resources stay in each profile. Games may still download extra files, especially if they store patches alongside saves. [Testing with real Android profiles](ROADMAP.md#1-fix-before-the-alpha) is still on the pre-alpha checklist.
 
 <details>
 <summary>CLI example and recovery</summary>
@@ -230,6 +267,8 @@ The FPS figures count frames presented by Android, including repeats. The test e
 
 Hover over a guest name to see how many of its **8,192 tasks** are in use. Threads count toward this limit. The daemon checks each running guest about every two seconds, even when the launcher is closed.
 
+The task budget limits simultaneous tasks. Android's 32-bit libraries also need thread IDs that fit in 16 bits. On kernels with a private per-namespace `pid_max`, FerroDroid limits the guest PID range to 1–65,535 before Android starts. It compares pinned procfs inodes on the same mount and skips this change when the setting is shared with the host.
+
 - **High load** means the guest is still running. Check the reason and save your progress.
 - **Overload protection unavailable** means the daemon cannot monitor this guest. Watch it yourself until monitoring recovers.
 - **Auto-paused** means the daemon froze the affected guest. Other guests keep running. Choose **Resume** to continue or **Stop** to shut it down. Unsaved progress may be lost on shutdown. From the CLI, use `ferrodroid instance thaw guest-1` or `ferrodroid instance stop guest-1` with your own ID.
@@ -242,7 +281,7 @@ If a group launch runs low on host RAM, the launcher skips the remaining guests.
 
 Before starting a guest, the daemon checks Linux `MemAvailable`. It leaves 10% of total RAM for the host, with a minimum reserve of 512 MiB and a maximum of 2 GiB. It budgets another 2 GiB per launch, or the configured hard memory limit if lower. Guests still starting or running within 15 seconds of reservation also count toward this estimate. This check cannot predict later demand from games or other programs.
 
-The daemon warns after two samples at 4,096 tasks or one at 7,168. Two consecutive samples at 7,168 or above can trigger a pause. Sustained growth toward the limit, repeated kernel task rejections and bursts of Android crash handlers can trigger earlier action. Brief crash handlers may escape sampling. See the [detection thresholds](crates/ferrodroid-daemon/src/overload.rs) for details.
+The daemon warns after two samples at 4,096 tasks or one at 7,168. Two consecutive samples at 7,168 or above can trigger a pause. Sustained growth toward the limit, repeated kernel task rejections and bursts of Android crash handlers can trigger earlier action. The daemon also checks for repeated SurfaceFlinger restarts, which can occur after a display disconnect. Two observed replacements in 30 seconds raise a warning and four trigger a pause. Stop and restart that guest if its original display has exited. Brief crash handlers may escape sampling. See the [detection thresholds](crates/ferrodroid-daemon/src/overload.rs) for details.
 
 An automatic pause requires the same ownership and process checks as a manual freeze. The guest stays paused until you act. Resuming clears the samples and gives the guest ten seconds before monitoring resumes. The kernel task and memory limits remain in effect. Check `metrics.protection` in `ferrodroid instance status guest-1` for the current reason. Older daemons omit this field and do not provide automatic protection.
 

@@ -27,8 +27,9 @@ impl FerroDroidApp {
                 );
                 for (tab, label, y) in [
                     (NavTab::Home, "Quick launch", 108.),
-                    (NavTab::Instances, "All instances", 154.),
-                    (NavTab::Templates, "Templates", 200.),
+                    (NavTab::Games, "Game library", 154.),
+                    (NavTab::Instances, "All instances", 200.),
+                    (NavTab::Templates, "Templates", 246.),
                     (NavTab::Settings, "Settings", r.height() / s - 95.),
                 ] {
                     let active =
@@ -44,9 +45,9 @@ impl FerroDroidApp {
                         self.tab = tab;
                     }
                 }
-                p.hline(at(23., 0.).x..=at(222., 0.).x, at(0., 245.).y, rule);
+                p.hline(at(23., 0.).x..=at(222., 0.).x, at(0., 291.).y, rule);
                 p.text(
-                    at(29., 278.),
+                    at(29., 324.),
                     Align2::LEFT_CENTER,
                     "Groups",
                     bold(15. * s),
@@ -54,7 +55,7 @@ impl FerroDroidApp {
                 );
                 let add = ui
                     .interact(
-                        Rect::from_center_size(at(205., 278.), Vec2::splat(35. * s)),
+                        Rect::from_center_size(at(205., 324.), Vec2::splat(35. * s)),
                         ui.id().with("new-group"),
                         Sense::click(),
                     )
@@ -75,7 +76,7 @@ impl FerroDroidApp {
                     self.edit_group(false)
                 }
                 let groups =
-                    Rect::from_min_max(at(13., 306.), pos2(at(231., 0.).x, r.bottom() - 132. * s));
+                    Rect::from_min_max(at(13., 352.), pos2(at(231., 0.).x, r.bottom() - 132. * s));
                 let mut choice = None;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(groups), |ui| {
                     egui::ScrollArea::vertical()
@@ -164,13 +165,13 @@ impl FerroDroidApp {
                 p.circle_filled(
                     pos2(r.left() + 34. * s, y),
                     6. * s,
-                    if snap.compositor_online {
+                    if snap.any_display_online() {
                         STATUS_ONLINE
                     } else {
                         TEXT_MUTED
                     },
                 );
-                let mut label = if snap.compositor_online {
+                let mut label = if snap.any_display_online() {
                     "Display open"
                 } else {
                     "Display closed"
@@ -201,6 +202,7 @@ impl FerroDroidApp {
                     ("F9", "Grid"),
                     ("F8", "Sync"),
                     ("F7", "Audio"),
+                    ("F6", "Template"),
                 ] {
                     x = p
                         .text(
@@ -493,8 +495,15 @@ impl FerroDroidApp {
             &selection.summary,
             FontId::proportional(16. * s),
             TEXT_SECONDARY,
-            right - left,
+            right - left - 175.,
         );
+        let choice = Rect::from_center_size(pos2(right - 81., at(0., 106.).y), vec2(162., 22.));
+        let mut choice_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(choice)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        self.window_choice(&mut choice_ui);
         self.action_button(
             ui,
             button,
@@ -1154,6 +1163,15 @@ fn nav_row(
     let c = r.left_center() + vec2(24. * s, 0.);
     let stroke = Stroke::new(1.6 * s, if active { ACCENT_AMBER } else { TEXT_MUTED });
     match tab {
+        Some(NavTab::Games) => {
+            for x in [-8., -2., 5.] {
+                let offset = if x == 5. { 3. } else { 0. };
+                p.line_segment(
+                    [c + vec2(x, -8.) * s, c + vec2(x + offset, 8.) * s],
+                    Stroke::new(3. * s, stroke.color),
+                );
+            }
+        }
         Some(NavTab::Templates) => layers(p, c, s * 0.68),
         Some(NavTab::Settings) => {
             for d in [-5., 5.] {

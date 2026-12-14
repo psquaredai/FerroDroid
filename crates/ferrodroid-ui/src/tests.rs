@@ -535,6 +535,7 @@ fn preview_toggle_and_selection_are_independent_at_minimum_size() {
     let labels = ui.frame(&snap, vec![]);
     let selected = ui.app.groups.selected.clone();
     for label in [
+        "Separate windows",
         "Live previews",
         "Launch 4",
         "Save group",
@@ -578,6 +579,93 @@ fn unchanged_settings_preserve_custom_limits_and_arm_properties() {
         serde_json::to_value(updated).unwrap(),
         serde_json::to_value(&snap.instances[0]).unwrap()
     );
+}
+
+#[test]
+fn focused_raid_shortcut_requires_confirmation_for_the_matching_source() {
+    let mut ui = Harness::new(vec2(880., 580.));
+    let mut snap = sample();
+    snap.instances[1].data_template = None;
+    snap.instances[2].data_template = None;
+    let mut guest = running("guest-3");
+    guest.metrics.pid = Some(42);
+    snap.source_games
+        .insert(guest.id.clone(), vec!["com.plarium.raidlegends".into()]);
+    snap.live_status.insert(guest.id.clone(), guest);
+    ui.app.capture_pid = Some(42);
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    assert_eq!(ui.app.capture_form.source_instance, "guest-3");
+    assert_eq!(ui.app.capture_form.name, "raid-base");
+    assert!(ui.rx.try_recv().is_err());
+    ui.click(&snap, find(&labels, "Stop & capture template")[0]);
+    let UiAction::CaptureTemplate {
+        source_instance,
+        stop_pid,
+        overwrite,
+        ..
+    } = ui.rx.try_recv().unwrap()
+    else {
+        panic!("expected template capture")
+    };
+    assert_eq!(source_instance, "guest-3");
+    assert_eq!(stop_pid, Some(42));
+    assert!(!overwrite);
+    ui.app.capture_pid = Some(99);
+    ui.frame(&snap, vec![]);
+    assert!(!ui.app.capture_form.open);
+    snap.instances[2].data_template = Some("shared".into());
+    ui.app.capture_pid = Some(42);
+    ui.frame(&snap, vec![]);
+    assert!(!ui.app.capture_form.open);
+    assert!(ui.rx.try_recv().is_err());
+}
+
+#[test]
+fn raid_template_launch_targets_only_its_stopped_profiles() {
+    let mut ui = Harness::new(vec2(880., 580.));
+    let mut snap = sample();
+    for cfg in &mut snap.instances[..3] {
+        cfg.data_template = Some("custom".into());
+    }
+    snap.live_status
+        .insert("guest-2".into(), running("guest-2"));
+    snap.templates.push(ferrodroid_images::TemplateManifest {
+        name: "custom".into(),
+        description: String::new(),
+        source_instance: "source".into(),
+        base_image: "test".into(),
+        sanitized_identity: true,
+        installer_sha256: None,
+        game_packages: vec!["com.plarium.raidlegends".into()],
+        data_base: Default::default(),
+    });
+    ui.app.tab = NavTab::Templates;
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Launch RAID (2)")[0]);
+    let UiAction::StartInstances {
+        ids,
+        game: Some((template, game)),
+        ..
+    } = ui.rx.try_recv().unwrap()
+    else {
+        panic!("expected profile launch")
+    };
+    assert_eq!(ids, ["guest-1", "guest-3"]);
+    assert_eq!(template, "custom");
+    assert_eq!(game.id, "raid");
+
+    ui.click(&snap, find(&labels, "Create profiles…")[0]);
+    ui.frame(&snap, vec![]);
+    let form = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&form, "Create 4 instances")[0]);
+    let UiAction::CreateBatch(params) = ui.rx.try_recv().unwrap() else {
+        panic!("expected new profiles")
+    };
+    assert_eq!(params.template.as_deref(), Some("custom"));
+    assert_eq!(params.count, 4);
+    assert_eq!(ui.app.tab, NavTab::Templates);
 }
 
 #[test]
@@ -677,11 +765,150 @@ fn game_update_requires_stopped_profiles_and_explicit_confirmation() {
         panic!()
     };
     assert_eq!(update.name, "epic7-base");
-    assert_eq!(update.package, dialogs::EPIC_SEVEN);
+    assert_eq!(update.package, "com.stove.epic7.google");
     assert_eq!(update.source, "source");
     assert_eq!(
         update.profiles,
         ["guest-1", "guest-2", "guest-3", "guest-4"]
     );
     assert!(ui.app.game_update.is_none());
+}
+
+#[test]
+fn play_store_shortcut_keeps_google_out_of_templates() {
+    let mut ui = Harness::new(vec2(1320., 1050.));
+    let mut snap = sample();
+    let mut guest = running("play-store");
+    guest.metrics.pid = Some(123);
+    snap.live_status.insert(guest.id.clone(), guest);
+    let cfg = InstanceConfig::new("play-store", "test", 7, DevicePreset::Pixel8Pro);
+    assert!(!dialogs::can_capture(&snap, &cfg));
+    snap.instances.push(cfg);
+    ui.app.capture_pid = Some(123);
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    assert_eq!(ui.app.tab, NavTab::Games);
+    assert!(!ui.app.capture_form.open);
+    let sw = game_profile::game_profiles()
+        .iter()
+        .position(|g| g.id == "summoners-war")
+        .unwrap();
+    ui.click(&snap, find(&labels, "Summoners War")[0]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Google Play")[0]);
+    assert!(
+        matches!(ui.rx.try_recv().unwrap(), UiAction::SetupGame { profile, action: bridge::setup::Setup::Store, .. } if profile.id == "summoners-war")
+    );
+    ui.click(&snap, find(&labels, "Import game")[0]);
+    assert!(ui.rx.try_recv().is_err());
+    snap.source_games.insert(
+        "play-store".into(),
+        vec![game_profile::game_profiles()[sw].package.clone()],
+    );
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Import game")[0]);
+    assert!(
+        matches!(ui.rx.try_recv().unwrap(), UiAction::SetupGame { profile, action: bridge::setup::Setup::Import { source, revision: None }, .. } if profile.id == "summoners-war" && source == "play-store")
+    );
+}
+
+#[test]
+fn library_uses_only_selected_players_and_keeps_quick_launch_separate() {
+    let mut ui = Harness::new(vec2(1024., 760.));
+    let mut snap = sample();
+    for player in &mut snap.instances[..3] {
+        player.data_template = Some("raid-clean".into());
+    }
+    snap.live_status
+        .insert("guest-2".into(), running("guest-2"));
+    snap.templates.push(ferrodroid_images::TemplateManifest {
+        name: "raid-clean".into(),
+        description: String::new(),
+        source_instance: "play-store".into(),
+        base_image: "test".into(),
+        sanitized_identity: true,
+        installer_sha256: Some("a".repeat(64)),
+        game_packages: vec!["com.plarium.raidlegends".into()],
+        data_base: Default::default(),
+    });
+    ui.frame(&snap, vec![]);
+    let previous = ui.app.groups.selected.clone();
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Game library")[0]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "RAID")[0]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "All stopped")[0]);
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Launch selected (2)")[0]);
+    let UiAction::StartInstances {
+        ids,
+        game: Some((template, game)),
+        ..
+    } = ui.rx.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(ids, ["guest-1", "guest-3"]);
+    assert_eq!(template, "raid-clean");
+    assert_eq!(game.id, "raid");
+    assert_eq!(previous, ui.app.groups.selected);
+    ui.click(&snap, find(&labels, "Open")[0]);
+    assert!(matches!(ui.rx.try_recv().unwrap(),UiAction::OpenGame{id,..} if id=="guest-2"));
+    ui.click(&snap, find(&labels, "+ Create profiles")[0]);
+    assert_eq!(ui.app.create_form.template.as_deref(), Some("raid-clean"));
+    assert_eq!(ui.app.create_form.count, 1);
+    assert_eq!(ui.app.create_form.ram_max_mb, game.ram_mb);
+    ui.frame(&snap, vec![]);
+    let form = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&form, "Create")[0]);
+    assert!(
+        matches!(ui.rx.try_recv().unwrap(),UiAction::CreateBatch(p) if p.template.as_deref()==Some("raid-clean"))
+    );
+    assert_eq!(ui.app.tab, NavTab::Games);
+}
+
+#[test]
+fn separate_windows_choice_survives_reopen_and_applies_to_single_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ui = Harness::new(vec2(1024., 760.));
+    let snap = sample();
+    ui.app.bridge.paths.data_root = dir.path().to_path_buf();
+    ui.frame(&snap, vec![]);
+    let labels = ui.frame(&snap, vec![]);
+    assert!(!ui.app.compositor.separate);
+    ui.click(&snap, find(&labels, "Separate windows")[0]);
+    assert!(ui.app.compositor.separate);
+    ui.app = FerroDroidApp::with_bridge(Previews::new(&ui.ctx), ui.app.bridge);
+    ui.app.launch(vec!["guest-1".into()]);
+    let UiAction::StartInstances {
+        compositor, ids, ..
+    } = ui.rx.try_recv().unwrap()
+    else {
+        panic!()
+    };
+    assert!(compositor.separate);
+    assert_eq!(ids, ["guest-1"]);
+    ui.app.tab = NavTab::Games;
+    let labels = ui.frame(&snap, vec![]);
+    ui.click(&snap, find(&labels, "Separate windows")[0]);
+    assert!(!ui.app.compositor.separate);
+    assert!(!Groups::load(dir.path()).unwrap().unwrap().separate_windows);
+}
+
+#[test]
+fn another_live_window_does_not_hide_an_unreachable_display() {
+    let mut snap = sample();
+    let mut guest = running("guest-1");
+    let path = "/run/user/1000/fd-win-guest-1";
+    guest.wayland_socket = Some(path.to_owned());
+    snap.live_status.insert(guest.id.clone(), guest);
+    snap.compositor_online = true;
+    let selected = ["guest-1".to_string()].into_iter().collect();
+    assert_eq!(Selection::new(&snap, &selected).action, NextAction::Recover);
+    snap.compositor_online = false;
+    snap.profile_displays.insert("guest-1".into(), path.into());
+    assert_eq!(Selection::new(&snap, &selected).action, NextAction::Display);
+    assert!(snap.any_display_online());
+    assert!(!snap.display_online_for("guest-2"));
 }

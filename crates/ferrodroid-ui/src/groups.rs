@@ -16,6 +16,8 @@ pub struct Groups {
     pub saved: BTreeMap<String, Members>,
     pub active: Option<String>,
     pub selected: Members,
+    #[serde(default)]
+    pub separate_windows: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub quick: Members,
 }
@@ -203,7 +205,7 @@ impl Selection {
                 .get(&i.id)
                 .is_some_and(|s| s.state == InstanceState::Running)
         }) {
-            if snap.compositor_online {
+            if selected.iter().all(|i| snap.display_online_for(&i.id)) {
                 NextAction::Display
             } else {
                 NextAction::Recover

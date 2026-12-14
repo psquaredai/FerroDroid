@@ -97,24 +97,48 @@ pub(super) fn stopped(snap: &UiSnapshot, id: &str) -> bool {
             .is_none_or(|g| g.state == InstanceState::Stopped)
 }
 
+fn running_source(snap: &UiSnapshot, id: &str) -> Option<u32> {
+    let guest = snap.live_status.get(id)?;
+    (snap.daemon_online
+        && snap.status_available
+        && guest.state == InstanceState::Running
+        && guest.recovery.is_none())
+    .then_some(guest.metrics.pid)?
+}
+
+pub(super) fn can_capture(snap: &UiSnapshot, cfg: &InstanceConfig) -> bool {
+    cfg.id != bridge::setup::STORE
+        && cfg.data_template.is_none()
+        && (stopped(snap, &cfg.id) || running_source(snap, &cfg.id).is_some())
+}
+
+fn capture_name(snap: &UiSnapshot, source: &str) -> String {
+    if source.is_empty() {
+        String::new()
+    } else if let Some([pkg]) = snap.source_games.get(source).map(Vec::as_slice)
+        && let Some(game) = game_profile::by_package(pkg)
+    {
+        format!("{}-base", game.id)
+    } else {
+        format!("{source}-base")
+    }
+}
+
 impl FerroDroidApp {
     pub(super) fn capture_from(&mut self, snap: &UiSnapshot, source: Option<&str>) {
         let source = source
             .or_else(|| {
                 snap.instances
                     .iter()
-                    .find(|i| i.data_template.is_none() && stopped(snap, &i.id))
+                    .filter(|i| can_capture(snap, i))
+                    .min_by_key(|i| !stopped(snap, &i.id))
                     .map(|i| i.id.as_str())
             })
             .unwrap_or("");
         self.capture_form = CaptureFormState {
             open: true,
             source_instance: source.into(),
-            name: if source.is_empty() {
-                String::new()
-            } else {
-                format!("{source}-base")
-            },
+            name: capture_name(snap, source),
             description: String::new(),
             overwrite: false,
         };
@@ -134,6 +158,7 @@ impl FerroDroidApp {
             field(ui, "Count", |ui| {
                 ui.add(egui::Slider::new(&mut form.count, 1..=8));
             });
+            let previous = form.template.clone();
             field(ui, "Game template", |ui| {
                 let current = form.template.as_deref().unwrap_or("Standalone").to_owned();
                 choice(ui, "template", &current, |ui| {
@@ -148,7 +173,17 @@ impl FerroDroidApp {
                 .iter()
                 .find(|t| Some(&t.name) == form.template.as_ref());
             if let Some(tpl) = template {
-                if tpl.sanitized_identity {
+                if previous != form.template
+                    && let Some(game) = tpl.single_game()
+                {
+                    form.apply_game(game);
+                }
+                if tpl.installer_sha256.is_some() {
+                    ui.colored_label(
+                        TEXT_SECONDARY,
+                        "Fresh Android data. The game installs on first launch.",
+                    );
+                } else if tpl.sanitized_identity {
                     ui.colored_label(
                         TEXT_SECONDARY,
                         "Profiles share the template. Each keeps its own changes.",
@@ -240,11 +275,11 @@ impl FerroDroidApp {
         form.open = !close && !cancel && !submit;
         if submit {
             let (width, height, _) = RESOLUTIONS[form.res_idx];
-            let image = snap
+            let template = snap
                 .templates
                 .iter()
-                .find(|t| Some(&t.name) == form.template.as_ref())
-                .map_or(&form.image_name, |t| &t.base_image);
+                .find(|t| Some(&t.name) == form.template.as_ref());
+            let image = template.map_or(&form.image_name, |t| &t.base_image);
             let params = CreateBatchParams {
                 base_name: form.base_name.clone(),
                 count: form.count,
@@ -260,7 +295,16 @@ impl FerroDroidApp {
                 arm_bridge: form.arm_bridge.clone(),
             };
             self.dispatch(UiAction::CreateBatch(params));
-            self.tab = NavTab::Instances;
+            if let Some(tpl) =
+                template.filter(|t| t.games().next().is_some() && t.sanitized_identity)
+            {
+                if self.tab != NavTab::Games {
+                    self.template_target = Some(tpl.name.clone());
+                    self.tab = NavTab::Templates;
+                }
+            } else {
+                self.tab = NavTab::Instances;
+            }
         }
     }
     pub(super) fn render_edit_modal(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
@@ -370,13 +414,13 @@ impl FerroDroidApp {
         }
         let mut submit = false;
         let mut cancel = false;
+        let mut library_game = None;
         let close = dialog(ctx, "capture_template", "Capture template", 460., |ui| {
-            ui.colored_label(TEXT_SECONDARY, "Use a stopped standalone instance with the game installed and patched. This copies its Android data into a shared template.");
-            ui.colored_label(STATUS_ECO, "Capture before signing in. Some apps keep saved logins even after identity cleanup.");
+            ui.colored_label(TEXT_SECONDARY, "This copies the standalone instance’s Android data. Finish all downloads and save your progress first.");
             let sources: Vec<_> = snap
                 .instances
                 .iter()
-                .filter(|i| i.data_template.is_none() && stopped(snap, &i.id))
+                .filter(|i| can_capture(snap, i))
                 .collect();
             field(ui, "Source instance", |ui| {
                 let current = if form.source_instance.is_empty() {
@@ -395,16 +439,49 @@ impl FerroDroidApp {
                             .changed()
                         {
                             form.overwrite = false;
-                            if form.name.is_empty() || form.name == format!("{current}-base") {
-                                form.name = format!("{}-base", source.id);
+                            if form.name.is_empty() || form.name == capture_name(snap, &current) {
+                                form.name = capture_name(snap, &source.id);
                             }
                         }
                     }
                     if sources.is_empty() {
-                        ui.label("No stopped standalone instances");
+                        ui.label("No available standalone instances");
                     }
                 });
             });
+            if let Some(packages) = snap.source_games.get(&form.source_instance) {
+                for game in packages.iter().filter_map(|p| game_profile::by_package(p)) {
+                    if ui
+                        .link(format!("Import {} APKs only in Game library", game.name))
+                        .clicked()
+                    {
+                        library_game = Some(game.package.clone());
+                    }
+                    let detail = if game.shared.is_empty() {
+                        "Keep APKs and OBBs. Game downloads may be required again."
+                    } else {
+                        "Keep recognized downloads and remove local profile data from the copy."
+                    };
+                    ui.colored_label(
+                        TEXT_SECONDARY,
+                        format!("{} · {} · {detail}", game.name, game.status.label()),
+                    );
+                }
+            }
+            ui.colored_label(
+                STATUS_ECO,
+                "Other apps may retain logins. Check a fresh profile before using it.",
+            );
+            let running = running_source(snap, &form.source_instance).is_some();
+            if running {
+                ui.colored_label(
+                    STATUS_ECO,
+                    format!(
+                        "{} will stop before capture and stay stopped.",
+                        form.source_instance
+                    ),
+                );
+            }
             field(ui, "Template name", |ui| {
                 if ui
                     .add(
@@ -430,8 +507,14 @@ impl FerroDroidApp {
                     if sources.is_empty() {
                         "Stop a standalone instance to use it as the source."
                     } else {
-                        "Choose a stopped source and enter a valid template name."
+                        "Choose a standalone source and enter a valid template name."
                     },
+                );
+            } else if existing.is_some_and(|t| t.installer_sha256.is_some()) {
+                ready = false;
+                ui.colored_label(
+                    STATUS_ECO,
+                    "This installation belongs to Game library. Choose another name.",
                 );
             } else if let Some(tpl) = existing {
                 let in_use = snap
@@ -453,7 +536,11 @@ impl FerroDroidApp {
             }
             submit = actions(
                 ui,
-                if existing.is_some() {
+                if running && existing.is_some() {
+                    "Stop & replace template"
+                } else if running {
+                    "Stop & capture template"
+                } else if existing.is_some() {
                     "Replace template"
                 } else {
                     "Capture template"
@@ -462,6 +549,13 @@ impl FerroDroidApp {
                 &mut cancel,
             );
         });
+        if let Some(package) = library_game {
+            form.open = false;
+            self.tab = NavTab::Games;
+            self.games.package = package;
+            self.games.source = form.source_instance.clone();
+            return;
+        }
         form.open = !close && !cancel && !submit;
         if submit {
             let action = UiAction::CaptureTemplate {
@@ -469,7 +563,9 @@ impl FerroDroidApp {
                 source_instance: form.source_instance.clone(),
                 description: form.description.clone(),
                 overwrite: form.overwrite,
+                stop_pid: running_source(snap, &form.source_instance),
             };
+            self.template_target = valid_name(&form.name);
             self.dispatch(action);
             self.tab = NavTab::Templates;
         }
@@ -501,8 +597,6 @@ impl FerroDroidApp {
         }
     }
 }
-
-pub(super) const EPIC_SEVEN: &str = "com.stove.epic7.google";
 
 impl FerroDroidApp {
     pub(super) fn render_update_modal(&mut self, ctx: &egui::Context, snap: &UiSnapshot) {
@@ -596,10 +690,12 @@ impl FerroDroidApp {
             if let Some(reason) = &issue {
                 confirmed = false;
                 ui.colored_label(STATUS_ECO, reason);
-            } else if package == EPIC_SEVEN {
+            } else if let Some(game) =
+                game_profile::by_package(package).filter(|g| !g.shared.is_empty())
+            {
                 ui.colored_label(
                     TEXT_SECONDARY,
-                    "Epic Seven   ·   APK, OBB and downloaded game resources",
+                    format!("{}   ·   APK, OBB and shared downloads", game.name),
                 );
             } else {
                 ui.colored_label(

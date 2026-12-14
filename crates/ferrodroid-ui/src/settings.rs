@@ -93,6 +93,75 @@ impl FerroDroidApp {
         });
     }
 
+    fn game_profiles(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
+        use bridge::setup::{STORE, Setup};
+        section(ui, "Game profiles");
+        ui.colored_label(TEXT_SECONDARY, "For fresh profiles, use Game library. Advanced setup below creates a standalone source for full captures with F6.");
+        let ready = snap.daemon_online && snap.status_available && snap.busy_message.is_none();
+        let running = snap
+            .live_status
+            .get(STORE)
+            .is_some_and(|s| s.state == InstanceState::Running && s.recovery.is_none());
+        surface_card(BORDER_HAIRLINE, BG_CARD).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            for (index, game) in game_profile::game_profiles().iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                let installed = snap
+                    .source_games
+                    .get(STORE)
+                    .is_some_and(|pkgs| pkgs.contains(&game.package));
+                let source = format!("{}-master", game.id);
+                let exists = snap.instances.iter().any(|i| i.id == source);
+                let detail = format!(
+                    "{} · {} MiB · {}% CPU · {}",
+                    game.status.label(),
+                    game.ram_mb,
+                    game.cpu_percent,
+                    game.arm_bridge
+                );
+                row(ui, &game.name, &detail, |ui| {
+                    let mut send = |action| {
+                        self.dispatch(UiAction::SetupGame {
+                            profile: game,
+                            action,
+                            compositor: self.compositor.clone(),
+                        })
+                    };
+                    if ui
+                        .add_enabled(
+                            ready && installed && running && !exists,
+                            secondary_action("Create source"),
+                        )
+                        .on_disabled_hover_text(if exists {
+                            format!("{source} already exists.")
+                        } else {
+                            "Start the engine and install the game in play-store first.".into()
+                        })
+                        .on_hover_text(format!(
+                            "Install only the APKs in a new standalone instance named {source}."
+                        ))
+                        .clicked()
+                    {
+                        send(Setup::Source);
+                    }
+                    if ui
+                        .add_enabled(ready, secondary_action("Google Play"))
+                        .on_disabled_hover_text("Start the engine first.")
+                        .on_hover_text(format!(
+                            "Open {} in the dedicated play-store instance.",
+                            game.package
+                        ))
+                        .clicked()
+                    {
+                        send(Setup::Store);
+                    }
+                });
+            }
+        });
+    }
+
     pub(super) fn render_settings_view(&mut self, ui: &mut Ui, snap: &UiSnapshot) {
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(30, 24))
@@ -100,15 +169,18 @@ impl FerroDroidApp {
                 ui.label(RichText::new("Settings").font(bold(26.)));
                 ui.colored_label(
                     TEXT_SECONDARY,
-                    "Display preferences apply to the next window opened during this session.",
+                    "Window choice is saved for future launches. Running instances stay in their current windows.",
                 );
                 surface_card(BORDER_HAIRLINE, BG_CARD).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     egui::Grid::new("display_preferences")
                         .spacing([18., 9.])
                         .show(ui, |ui| {
-                            ui.label("Display mode");
-                            ui.horizontal(|ui| {
+                            ui.label("Launch layout");
+                            self.window_choice(ui);
+                            ui.end_row();
+                            ui.label("Shared display");
+                            ui.add_enabled_ui(!self.compositor.separate, |ui| ui.horizontal(|ui| {
                                 ui.selectable_value(
                                     &mut self.compositor.mode,
                                     LayoutMode::MultiGrid,
@@ -120,7 +192,7 @@ impl FerroDroidApp {
                                     "Single view",
                                 );
                                 ui.colored_label(TEXT_MUTED, "F9");
-                            });
+                            }));
                             ui.end_row();
                             ui.label("Focused FPS");
                             ui.horizontal(|ui| {
@@ -142,13 +214,14 @@ impl FerroDroidApp {
                                         format!("{fps} FPS"),
                                     );
                                 }
-                                ui.colored_label(TEXT_MUTED, "F10");
+                                ui.colored_label(TEXT_MUTED, "F10 · off by default");
                             });
                             ui.end_row();
                         });
                 });
                 section(ui, "Android components");
                 self.downloads(ui, snap);
+                self.game_profiles(ui, snap);
                 ui.add_space(10.);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("System diagnostics").font(bold(20.)));
