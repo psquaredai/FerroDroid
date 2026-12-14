@@ -1567,9 +1567,12 @@ impl Inner {
     ) -> Result<()> {
         let host = &self.host;
         if host.is_alive(&process) {
-            // Frozen tasks cannot act on SIGTERM; SIGKILL works either way. Thaw even if a
-            // freeze was only requested and not yet confirmed.
-            if has_cgroup && let Err(err) = host.set_frozen(id, false) {
+            // SIGTERM needs a thaw, SIGKILL does not. Releasing a frozen crash
+            // storm just before cgroup.kill lets it fork hundreds more helpers.
+            if !force
+                && has_cgroup
+                && let Err(err) = host.set_frozen(id, false)
+            {
                 warn!(err = %format!("{err:#}"), instance = id, "could not thaw before stop");
             }
 
@@ -2010,6 +2013,9 @@ fn spawn_android_init(
     cgroup_procs: &Path,
     timeout: Duration,
 ) -> Result<u32> {
+    // Pin the original procfs inode before creating the PID namespace. It
+    // must stay live and on the same procfs mount for the comparison below.
+    let parent_pid_max = std::fs::File::open(PID_MAX).ok();
     let procs = CString::new(cgroup_procs.as_os_str().as_bytes())
         .context("cgroup path contains a NUL byte")?;
     // Close-on-exec so helper processes spawned concurrently never keep these pipes open.
@@ -2086,7 +2092,13 @@ fn spawn_android_init(
                 Ok(ForkResult::Child) => {
                     drop(pid_write);
                     // A successful exec replaces this process and closes the status pipe.
-                    let Err(err) = container_child_exec(spec);
+                    let Err(err) = (|| {
+                        if let Some(parent) = parent_pid_max {
+                            limit_android_pids(&parent)
+                                .context("configuring private Android PID range")?;
+                        }
+                        container_child_exec(spec)
+                    })();
                     let message = format!("{err:#}");
                     let _ = nix::unistd::write(&status_write, message.as_bytes());
                     unsafe { libc::_exit(102) };
@@ -2095,6 +2107,56 @@ fn spawn_android_init(
             }
         }
     }
+}
+
+const PID_MAX: &str = "/proc/sys/kernel/pid_max";
+
+/// Bionic's 32-bit recursive mutex owner is a 16-bit thread ID. Once
+/// media services reach TID 65536, even their crash_dump32 can abort.
+/// Linux 6.14+ gives pid_max its own inode in each PID namespace. Check
+/// the actual descriptors *before* pivot_root or mounting a new /proc.
+/// On kernels with a global pid_max both opens see the same pinned inode.
+/// Never write in that case, or when isolation cannot be confirmed.
+fn limit_android_pids(parent: &std::fs::File) -> io::Result<()> {
+    use std::io::{Read, Seek, Write};
+    if Pid::this().as_raw() != 1 {
+        return Ok(());
+    }
+    // Check isolation before even requesting write access. Some deployments
+    // have a read-only procfs. They can still use restart-loop protection.
+    let before = parent.metadata()?;
+    let private =
+        |after: &std::fs::Metadata| before.dev() == after.dev() && before.ino() != after.ino();
+    if !private(&std::fs::symlink_metadata(PID_MAX)?) {
+        return Ok(());
+    }
+    let mut guest = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(PID_MAX)
+    {
+        Ok(file) => file,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if !private(&guest.metadata()?) {
+        return Ok(());
+    }
+    let mut value = String::new();
+    guest.read_to_string(&mut value)?;
+    if value.trim().parse::<u32>().is_ok_and(|max| max > 65536) {
+        guest.rewind()?;
+        guest.write_all(b"65536\n")?;
+    }
+    Ok(())
 }
 
 fn describe_bootstrap_exit(status: nix::Result<WaitStatus>) -> String {
@@ -2531,6 +2593,7 @@ mod tests {
         foreign: HashSet<String>,
         /// A guest process moves to this cgroup once the instance is frozen.
         escape_on_freeze: HashMap<String, String>,
+        thaw_requests: usize,
         /// Instances whose freeze the kernel never confirms.
         freeze_stuck: HashSet<String>,
         /// Instances the status scan does not find.
@@ -2776,6 +2839,7 @@ mod tests {
                         .push(Some(path));
                 }
             } else {
+                st.thaw_requests += 1;
                 st.frozen.remove(instance_id);
             }
             Ok(())
@@ -3532,11 +3596,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn forced_stop_skips_sigterm_and_thaws_frozen_instance() {
+    async fn forced_stop_skips_sigterm_and_keeps_storm_frozen() {
         let fx = fixture("force");
         fx.backend.start(&config("cold", 8), None).await.unwrap();
         fx.backend.freeze("cold").await.unwrap();
         fx.backend.stop("cold", true).await.unwrap();
+        assert_eq!(fx.host.st().thaw_requests, 0);
         let signals: Vec<Signal> = fx.host.st().signals.iter().map(|(_, s)| *s).collect();
         assert_eq!(signals, vec![Signal::SIGKILL]);
         fx.host.assert_baseline();

@@ -328,6 +328,7 @@ fn detector_state_stays_bounded() {
         feed.step(Sample {
             tasks: 1000 + i,
             crash_handlers: pids,
+            surfaceflinger: None,
             limit_hits: i,
         });
         assert!(feed.detector.history.len() <= HISTORY_LEN);
@@ -403,7 +404,9 @@ impl Drop for Fixture {
 #[test]
 fn samples_tasks_rejections_and_guest_crash_handlers() {
     let fx = Fixture::new("sample");
-    fx.procs("", "10\n11\n");
+    fx.procs("", "10\n11\n12\n13\n");
+    fx.process(12, "surfaceflinger", NS);
+    fx.process(13, "surfaceflinger", "pid:[999]");
     fx.process(10, "init", NS);
     fx.process(11, "crash_dump64", NS);
     fx.procs("uid_1000/pid_20", "20\n21\n22\n23\n");
@@ -440,6 +443,7 @@ fn samples_tasks_rejections_and_guest_crash_handlers() {
         Sample {
             tasks: 1834,
             crash_handlers: vec![11, 20, 41],
+            surfaceflinger: Some(12),
             limit_hits: 7,
         }
     );
@@ -497,4 +501,24 @@ fn a_few_uninspectable_processes_are_tolerated() {
     fs::create_dir_all(fx.proc_root.join("51/comm")).unwrap();
     let err = format!("{:#}", fx.read().unwrap_err());
     assert!(err.contains("2 of 3 guest processes"), "{err}");
+}
+
+#[test]
+fn display_restart_loop_pauses_before_crash_helpers_accumulate() {
+    let mut feed = Feed::new();
+    let display = |pid| Sample {
+        surfaceflinger: Some(pid),
+        ..tasks_sample(1100)
+    };
+    for _ in 0..15 {
+        assert!(matches!(feed.step(display(100)), Decision::Healthy));
+        assert!(matches!(feed.tasks(1000), Decision::Healthy));
+    }
+    assert!(matches!(feed.step(display(200)), Decision::Healthy));
+    assert!(is_warn(&feed.step(display(300))));
+    assert!(is_warn(&feed.step(display(400))));
+    let event = feed.step(display(500));
+    assert!(matches!(event, Decision::Pause(_)));
+    assert!(reason(&event).contains("SurfaceFlinger"));
+    assert!(matches!(feed.after(12, display(600)), Decision::Healthy));
 }

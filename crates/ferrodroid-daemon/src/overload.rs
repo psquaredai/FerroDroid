@@ -16,6 +16,7 @@
 //! | Tasks in use | >= 4096 on two consecutive samples, or one sample >= 7168 | >= 7168 on two consecutive samples |
 //! | Task growth: >= 100/s over 5-8 s, every step growing, no step > 60% of it | at >= 3072 tasks | at >= 4096 tasks and the budget is reached within 30 s at that rate |
 //! | Forks rejected by the budget (`pids.events` `max`) | new rejections since the previous sample | new rejections now and in another interval within 20 s |
+//! | SurfaceFlinger replacements in the last 30 s | 2 | 4 |
 //! | Distinct new crash handler PIDs within 60 s | >= 6 | >= 48, or >= 16 at >= 4096 tasks, with a new one in this sample |
 //!
 //! Assumptions and limits:
@@ -88,6 +89,8 @@ pub(crate) struct Sample {
     pub tasks: u64,
     /// Sorted PIDs of crash handlers that run inside the guest PID namespace.
     pub crash_handlers: Vec<u32>,
+    /// Host PID of Android's display service. Missing samples are not restarts.
+    pub surfaceflinger: Option<u32>,
     /// `max` from `pids.events`: cumulative forks rejected by the task budget.
     pub limit_hits: u64,
 }
@@ -123,10 +126,11 @@ pub(crate) fn read_sample(
     })?;
     fs::symlink_metadata(proc_root.join("self"))
         .with_context(|| format!("process table {} is unavailable", proc_root.display()))?;
-    let crash_handlers = find_crash_handlers(&group.path, proc_root, namespace)?;
+    let (crash_handlers, surfaceflinger) = find_guest_services(&group.path, proc_root, namespace)?;
     Ok(Sample {
         tasks,
         crash_handlers,
+        surfaceflinger,
         limit_hits,
     })
 }
@@ -147,7 +151,12 @@ fn parse_pids_events(text: &str) -> Option<u64> {
 }
 
 /// Walks `cgroup.procs` of `root` and its child cgroups without following symlinks.
-fn find_crash_handlers(root: &Path, proc_root: &Path, namespace: &Path) -> Result<Vec<u32>> {
+fn find_guest_services(
+    root: &Path,
+    proc_root: &Path,
+    namespace: &Path,
+) -> Result<(Vec<u32>, Option<u32>)> {
+    let mut surfaceflinger = None;
     let deadline = Instant::now() + WALK_BUDGET;
     let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
     let (mut dirs, mut listed, mut unreadable) = (0usize, 0usize, 0usize);
@@ -180,9 +189,10 @@ fn find_crash_handlers(root: &Path, proc_root: &Path, namespace: &Path) -> Resul
                 break 'walk;
             }
             listed += 1;
-            match is_guest_crash_handler(proc_root, pid, namespace) {
-                Ok(true) => handlers.push(pid),
-                Ok(false) => {}
+            match guest_service(proc_root, pid, namespace) {
+                Ok(Some(Service::CrashHandler)) => handlers.push(pid),
+                Ok(Some(Service::SurfaceFlinger)) => surfaceflinger = Some(pid),
+                Ok(None) => {}
                 Err(()) => unreadable += 1,
             }
         }
@@ -222,12 +232,17 @@ fn find_crash_handlers(root: &Path, proc_root: &Path, namespace: &Path) -> Resul
     }
     handlers.sort_unstable();
     handlers.dedup();
-    Ok(handlers)
+    Ok((handlers, surfaceflinger))
 }
 
-/// `Ok(false)` for processes that are gone, other programs and processes outside the guest;
+enum Service {
+    CrashHandler,
+    SurfaceFlinger,
+}
+
+/// `Ok(None)` for processes that are gone, other programs and processes outside the guest;
 /// `Err` when a live process could not be inspected.
-fn is_guest_crash_handler(proc_root: &Path, pid: u32, namespace: &Path) -> Result<bool, ()> {
+fn guest_service(proc_root: &Path, pid: u32, namespace: &Path) -> Result<Option<Service>, ()> {
     let vanished = |err: &io::Error| {
         err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
     };
@@ -235,16 +250,20 @@ fn is_guest_crash_handler(proc_root: &Path, pid: u32, namespace: &Path) -> Resul
     let mut comm = [0u8; 32];
     let len = match File::open(dir.join("comm")).and_then(|mut f| f.read(&mut comm)) {
         Ok(len) => len,
-        Err(err) if vanished(&err) => return Ok(false),
+        Err(err) if vanished(&err) => return Ok(None),
         Err(_) => return Err(()),
     };
     let name = comm[..len].strip_suffix(b"\n").unwrap_or(&comm[..len]);
-    if !CRASH_HANDLER_NAMES.contains(&name) {
-        return Ok(false);
-    }
+    let service = if CRASH_HANDLER_NAMES.contains(&name) {
+        Service::CrashHandler
+    } else if name == b"surfaceflinger" {
+        Service::SurfaceFlinger
+    } else {
+        return Ok(None);
+    };
     match fs::read_link(dir.join("ns/pid")) {
-        Ok(link) => Ok(link == namespace),
-        Err(err) if vanished(&err) => Ok(false),
+        Ok(link) => Ok((link == namespace).then_some(service)),
+        Err(err) if vanished(&err) => Ok(None),
         Err(_) => Err(()),
     }
 }
@@ -252,6 +271,7 @@ fn is_guest_crash_handler(proc_root: &Path, pid: u32, namespace: &Path) -> Resul
 #[derive(Debug, Clone, Copy)]
 struct Point {
     at: Instant,
+    surfaceflinger: Option<u32>,
     tasks: u64,
     /// Forks rejected since the previous point.
     limit_delta: u64,
@@ -292,6 +312,7 @@ impl Detector {
         self.limit_hits = Some(sample.limit_hits);
         self.history.push_back(Point {
             at: now,
+            surfaceflinger: sample.surfaceflinger,
             tasks: sample.tasks,
             limit_delta,
         });
@@ -335,6 +356,29 @@ impl Detector {
         let mut pause = Vec::new();
         let mut warn = Vec::new();
 
+        // A lost Wayland listener causes hwcomposer -> SurfaceFlinger ->
+        // zygote -> media restarts while the task count can still look normal.
+        // Count distinct replacements, never a missed scan or a single crash.
+        if let Some(current) = sample.surfaceflinger {
+            let previous: std::collections::HashSet<_> = self
+                .history
+                .iter()
+                .filter_map(|p| p.surfaceflinger)
+                .filter(|pid| *pid != current)
+                .collect();
+            let restarts = previous.len();
+            if restarts >= 2 {
+                let reason = format!(
+                    "Android SurfaceFlinger restarted at least {restarts} times within {} s. Check the display connection and restart the instance",
+                    HISTORY_AGE.as_secs()
+                );
+                if restarts >= 4 {
+                    pause.push(reason);
+                } else {
+                    warn.push(reason);
+                }
+            }
+        }
         let previous = self.history.iter().rev().nth(1).map(|p| p.tasks);
         if tasks >= PAUSE_TASKS && previous.is_some_and(|p| p >= PAUSE_TASKS) {
             pause.push(format!(
