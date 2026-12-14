@@ -642,6 +642,8 @@ fn game_update_requires_stopped_profiles_and_explicit_confirmation() {
         source_instance: "source".into(),
         base_image: "test".into(),
         sanitized_identity: true,
+        installer_sha256: None,
+        game_packages: vec!["com.stove.epic7.google".into()],
         data_base: Default::default(),
     });
     ui.app.tab = NavTab::Templates;

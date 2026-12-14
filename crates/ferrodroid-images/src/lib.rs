@@ -3,6 +3,7 @@ mod artifact;
 pub mod downloader;
 #[cfg(test)]
 mod downloader_tests;
+pub mod game_profile;
 pub mod instance_store;
 mod publish;
 pub mod template_store;
@@ -14,6 +15,9 @@ use ferrodroid_core::FerroPaths;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// Standalone Android instance reserved for Google Play credentials.
+pub const PLAY_STORE: &str = "play-store";
 
 pub use downloader::{
     ImageChannel, download_lineage_image, install_libhoudini_overlay, install_libndk_overlay,

@@ -150,6 +150,9 @@ impl InstanceStore {
     /// The network slot is chosen under the store lock right before publication, after the
     /// (possibly long) copy, so concurrent creates and clones get distinct persisted slots.
     pub fn clone_instance(&self, source_id: &str, new_name: &str) -> Result<InstanceConfig> {
+        if source_id == crate::PLAY_STORE || sanitize_name(new_name)? == crate::PLAY_STORE {
+            bail!("The dedicated Play Store cannot be cloned or used as a clone target.");
+        }
         let mut cloned = self.load(source_id)?;
         let new_id = sanitize_name(new_name)?;
         let target_dir = self.paths.instance_dir(&new_id);
@@ -543,6 +546,43 @@ pub(crate) mod test_support {
             let paths = FerroPaths::from_root(root.join("data"), root.join("run"));
             paths.ensure_base_dirs().unwrap();
             Self { root, paths }
+        }
+    }
+
+    /// Keep publication tests independent of real guests on the developer's host.
+    pub(crate) struct IdleDaemon(PathBuf, Option<std::thread::JoinHandle<()>>);
+
+    impl Fixture {
+        pub(crate) fn idle_daemon(&self) -> IdleDaemon {
+            use std::io::{BufRead, BufReader, Write};
+            use std::os::unix::net::UnixListener;
+            let path = self.paths.daemon_socket();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let listener = UnixListener::bind(&path).unwrap();
+            let thread = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut request = String::new();
+                    if BufReader::new(&stream).read_line(&mut request).unwrap() == 0 {
+                        break;
+                    }
+                    assert!(matches!(
+                        serde_json::from_str(&request).unwrap(),
+                        ferrodroid_core::DaemonRequest::ListInstances
+                    ));
+                    let response =
+                        ferrodroid_core::DaemonResponse::InstanceList { instances: vec![] };
+                    writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                }
+            });
+            IdleDaemon(path, Some(thread))
+        }
+    }
+
+    impl Drop for IdleDaemon {
+        fn drop(&mut self) {
+            drop(std::os::unix::net::UnixStream::connect(&self.0));
+            let _ = self.1.take().unwrap().join();
         }
     }
 

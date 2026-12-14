@@ -1,0 +1,20 @@
+name = "RAID"
+package = "com.plarium.raidlegends"
+activity = "com.plarium.unity_app.UnityMainActivity"
+status = "separate_ids"
+player_id = "shared_prefs/com.plarium.raidlegends.v2.playerprefs.xml · 101%3AUserId"
+ram_mb = 4096
+cpu_percent = 250
+arm_bridge = "libhoudini.so"
+
+# Relative to Android/data/<package>. Keep only known downloads.
+shared = [
+  "files/*.pck",
+  "files/bundle_cdn.dat",
+  "files/bundle_manifest.data",
+  "files/bundle_manifest_hash.dat",
+  "files/UnityCache/Shared/__info",
+  "files/UnityCache/Shared/*/{hash32}/__data",
+  "files/UnityCache/Shared/*/{hash32}/__info",
+  "files/static-data/{version}/{hash32}",
+]

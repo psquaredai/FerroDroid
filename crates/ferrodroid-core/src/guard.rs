@@ -771,6 +771,26 @@ pub fn guard_capture_with(
     )
 }
 
+/// A live Play Store supplies read-only APK handles. Only the profiles using
+/// the target layer and the layer itself must be idle during publication.
+pub fn guard_library_publish(paths: &FerroPaths, template: &str) -> Result<()> {
+    let ids = template_dependents(paths, template)?;
+    let mut roots = vec![paths.template_dir(template)];
+    for id in &ids {
+        roots.extend(instance_roots(paths, id));
+    }
+    let view = query_daemon(&paths.daemon_socket(), STATE_QUERY_TIMEOUT);
+    check(
+        &HostRoots::system(),
+        paths,
+        &view,
+        &ids,
+        &roots,
+        LeftoverScope::Any,
+        &format!("publish game installation `{template}`"),
+    )
+}
+
 /// Guards deleting a template: no instance may depend on it, nothing may mount it, and
 /// without an answer from the daemon at `paths.daemon_socket()` no guest of an earlier run
 /// may remain.

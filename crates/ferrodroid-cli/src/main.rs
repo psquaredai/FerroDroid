@@ -489,13 +489,20 @@ fn handle_template(action: TemplateCommand, paths: &FerroPaths, socket: &Path) -
                 return Ok(());
             }
             println!(
-                "{:<20} {:<18} {:<10} DESCRIPTION",
-                "TEMPLATE", "SOURCE", "SANITIZED"
+                "{:<20} {:<18} {:<10} {:<20} DESCRIPTION",
+                "TEMPLATE", "SOURCE", "SANITIZED", "GAME PROFILES"
             );
             for tpl in items {
                 println!(
-                    "{:<20} {:<18} {:<10} {}",
-                    tpl.name, tpl.source_instance, tpl.sanitized_identity, tpl.description
+                    "{:<20} {:<18} {:<10} {:<20} {}",
+                    tpl.name,
+                    tpl.source_instance,
+                    tpl.sanitized_identity,
+                    tpl.games()
+                        .map(|g| g.id.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    tpl.description
                 );
             }
             Ok(())

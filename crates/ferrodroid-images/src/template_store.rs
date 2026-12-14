@@ -1,3 +1,5 @@
+mod installation;
+use crate::game_profile::{self, GameProfile, game_profiles};
 use crate::instance_store::{
     InstanceStore, StagingDir, copy_tree_reflink, crashpoint, lock_dir, sanitize_name, sync_dir,
     sync_filesystem, unique_suffix, validate_id, write_file_atomic,
@@ -35,48 +37,103 @@ pub struct TemplateManifest {
     pub source_instance: String,
     pub base_image: String,
     pub sanitized_identity: bool,
+    /// Present only on fresh APK-only layers. An old capture is never inferred
+    /// to be a clean installation from its name or sanitization flag.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer_sha256: Option<String>,
+    /// Set from the staged APK, independent of the user-chosen template name.
+    #[serde(default)]
+    pub game_packages: Vec<String>,
     pub data_base: PathBuf,
 }
 
-/// Paths relative to Android /data. Epic Seven's patched resources live in
-/// media/0/Android/data/…/files/gameres, outside these private directories.
-const EPIC7_PRIVATE: &[&str] = &[
-    "data/com.stove.epic7.google",
-    "user/0/com.stove.epic7.google",
-    "user_de/0/com.stove.epic7.google",
-    "media/0/Android/data/com.stove.epic7.google/files/config.db",
-    "media/0/Android/data/com.stove.epic7.google/files/config.db-journal",
-    "media/0/Android/data/com.stove.epic7.google/files/config.db-shm",
-    "media/0/Android/data/com.stove.epic7.google/files/config.db-wal",
-];
+/// Paths are derived from reviewed package names, never from the template manifest.
+fn private_path(base: &Path, rel: PathBuf, paths: &mut Vec<PathBuf>) -> Result<()> {
+    // Android may alias user/0 to data, which we already process separately.
+    if rel.starts_with("user/0")
+        && ancestors_are_real_dirs(base, Path::new("user/0"))?
+        && fs::read_link(base.join("user/0"))
+            .is_ok_and(|to| to == Path::new("/data/data") || to == Path::new("../data"))
+    {
+        return Ok(());
+    }
+    if !ancestors_are_real_dirs(base, &rel)? {
+        bail!("unsafe parent of guest data {}", rel.display());
+    }
+    match base.join(&rel).symlink_metadata() {
+        Ok(meta) if meta.is_dir() || meta.is_file() => paths.push(rel),
+        Ok(_) => bail!("unsafe guest data {}", rel.display()),
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        Err(err) => return Err(err.into()),
+    }
+    Ok(())
+}
 
-/// Return only existing private roots. Never descend into a linked ancestor.
-pub fn guest_private_paths(base: &Path) -> Result<Vec<&'static Path>> {
+fn collect_private_assets(
+    base: &Path,
+    game: &GameProfile,
+    root: &Path,
+    rel: &Path,
+    paths: &mut Vec<PathBuf>,
+) -> Result<()> {
+    for entry in fs::read_dir(base.join(root).join(rel))? {
+        let entry = entry?;
+        let child = rel.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if !kind.is_dir() && !kind.is_file() {
+            bail!("unsafe {} data {}", game.name, child.display());
+        }
+        if !game.is_asset(&child, kind.is_dir()) {
+            paths.push(root.join(child));
+        } else if kind.is_dir() {
+            collect_private_assets(base, game, root, &child, paths)?;
+        }
+    }
+    Ok(())
+}
+
+/// Used both on the unpublished copy and for first-boot masks on older templates.
+pub fn guest_private_paths(base: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
-    for rel in EPIC7_PRIVATE.iter().map(Path::new) {
-        // Some Android images alias user/0 to data. Its target is already
-        // handled above. Do not follow the link into the host filesystem.
-        if rel.starts_with("user/0")
-            && ancestors_are_real_dirs(base, Path::new("user/0"))?
-            && fs::read_link(base.join("user/0"))
-                .is_ok_and(|to| to == Path::new("/data/data") || to == Path::new("../data"))
-        {
-            continue;
+    for game in game_profiles() {
+        for parent in ["data", "user/0", "user_de/0", "media/0/Android/media"] {
+            private_path(base, Path::new(parent).join(&game.package), &mut paths)?;
         }
-        if !ancestors_are_real_dirs(base, rel)? {
-            bail!("unsafe parent of guest data {}", rel.display());
-        }
-        match base.join(rel).symlink_metadata() {
-            Ok(meta) if meta.is_dir() || meta.is_file() => paths.push(rel),
-            Ok(_) => bail!("unsafe guest data {}", rel.display()),
-            Err(err) if err.kind() == ErrorKind::NotFound => (),
-            Err(err) => return Err(err.into()),
+        let external = game.external();
+        if let Some(private) = &game.private_external {
+            for rel in private {
+                private_path(base, external.join(rel), &mut paths)?;
+            }
+        } else if game.shared.is_empty() {
+            private_path(base, external, &mut paths)?;
+        } else {
+            if !ancestors_are_real_dirs(base, &external)? {
+                bail!("unsafe parent of {} data", game.name);
+            }
+            if let Some(meta) = contained_meta(base, &external)? {
+                if !meta.is_dir() {
+                    bail!("unsafe {} data directory", game.name);
+                }
+                collect_private_assets(base, game, &external, Path::new(""), &mut paths)?;
+            }
         }
     }
     Ok(paths)
 }
 
 impl TemplateManifest {
+    pub fn games(&self) -> impl Iterator<Item = &'static GameProfile> + '_ {
+        game_profiles()
+            .iter()
+            .filter(|g| self.game_packages.contains(&g.package))
+    }
+
+    pub fn single_game(&self) -> Option<&'static GameProfile> {
+        let mut games = self.games();
+        let first = games.next()?;
+        games.next().is_none().then_some(first)
+    }
+
     pub fn read_for_base(base: &Path) -> Result<Self> {
         let parent = base.parent().context("missing template directory")?;
         let id = parent
@@ -108,6 +165,15 @@ impl TemplateManifest {
                 path.display(),
                 manifest.name
             );
+        }
+        if let Some(hash) = &manifest.installer_sha256
+            && (hash.len() != 64
+                || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                || !manifest.sanitized_identity
+                || manifest.game_packages.len() != 1
+                || validate_id(&manifest.source_instance).is_err())
+        {
+            bail!("Invalid installation manifest for `{id}`");
         }
         Ok(manifest)
     }
@@ -182,7 +248,16 @@ impl TemplateStore {
                             base.display()
                         )
                     }
-                    Ok(m) => out.push(m),
+                    Ok(mut m) => {
+                        // Older manifests (including has_raid) predate game_packages.
+                        // Inspect the actual APK tree, never the serialized data_base path.
+                        if m.game_packages.is_empty()
+                            && base.symlink_metadata().is_ok_and(|m| m.is_dir())
+                        {
+                            m.game_packages = installed_games(&base).unwrap_or_default();
+                        }
+                        out.push(m)
+                    }
                     Err(err) => tracing::warn!("ignoring template `{dir_name}`: {err:#}"),
                 }
             }
@@ -289,6 +364,9 @@ impl TemplateStore {
     ) -> Result<TemplateManifest> {
         let tpl_id = sanitize_name(template_name)?;
         validate_id(source_instance_id)?;
+        if source_instance_id == crate::PLAY_STORE {
+            bail!("Use Game library to import APKs. Capturing play-store would copy private data.");
+        }
         self.ensure_standalone_source(source_instance_id)?;
 
         let src_data = self.paths.instance_data_dir(source_instance_id);
@@ -323,17 +401,22 @@ impl TemplateStore {
             }
         };
 
-        let manifest = TemplateManifest {
+        let mut manifest = TemplateManifest {
             name: tpl_id.clone(),
             description: description.to_string(),
             source_instance: source_instance_id.to_string(),
             base_image: base_image.to_string(),
             sanitized_identity: sanitize_identity,
+            installer_sha256: None,
+            game_packages: vec![],
             data_base: self.paths.template_data_base(&tpl_id),
         };
-        let staging = self.stage_capture(&manifest)?;
+        let staging = self.stage_capture(&mut manifest)?;
         let _lock = self.lock()?;
         if replace_existing {
+            if self.validated_layout(&tpl_id)?.installer_sha256.is_some() {
+                bail!("Update this installation through Game library.");
+            }
             match tpl_dir.symlink_metadata() {
                 Ok(meta) if meta.is_dir() => {}
                 _ => bail!(
@@ -354,7 +437,7 @@ impl TemplateStore {
         Ok(manifest)
     }
 
-    fn stage_capture(&self, manifest: &TemplateManifest) -> Result<StagingDir> {
+    fn stage_capture(&self, manifest: &mut TemplateManifest) -> Result<StagingDir> {
         let tpl_id = &manifest.name;
         let src_data = self.paths.instance_data_dir(&manifest.source_instance);
         let staging = StagingDir::create(&self.paths.templates_dir(), tpl_id)?;
@@ -377,6 +460,7 @@ impl TemplateStore {
             })?;
         }
 
+        manifest.game_packages = installed_games(&staged_data_base)?;
         let raw = toml::to_string_pretty(manifest)?;
         let staged_manifest = self.relocate(
             tpl_id,
@@ -667,7 +751,7 @@ impl TemplateStore {
     /// * A guest APK directory is only removed when the template ships the package with a
     ///   real, non-empty `base.apk`. A guest-only app is never removed, because Android would
     ///   otherwise drop the app together with its data.
-    /// * In OBB and Epic Seven `gameres` directories, a guest file is only removed when the
+    /// * In OBB, RAID assets and Epic Seven `gameres` directories, a guest file is only removed when the
     ///   template has a regular file at the same path, and a non-empty guest file is never
     ///   replaced by an empty one. Guest-only files, symlinks and OverlayFS whiteouts stay;
     ///   a directory is removed only once it is empty and the template has it too.
@@ -731,20 +815,19 @@ impl TemplateStore {
         let mut trash = Trash::new(instance_dir);
         let result = (|| -> Result<()> {
             for pkg in packages {
-                // 1. Heavy external OBB and downloaded asset files that the template
-                //    replaces. Epic Seven keeps config.db (or an OverlayFS mask hiding the
-                //    template copy) beside gameres; other games may keep saves in
-                //    `files`, so only Epic Seven's resource directory is refreshed.
-                let mut replaced = vec![PathBuf::from("media/0/Android/obb").join(pkg)];
-                if pkg == "com.stove.epic7.google" {
-                    replaced.push(
-                        PathBuf::from("media/0/Android/data")
-                            .join(pkg)
-                            .join("files/gameres"),
-                    );
-                }
-                for rel in replaced {
-                    prune_replaced(upper, lower, &rel, &mut trash, &mut summary)?;
+                // Only prune downloads explicitly shared by this package.
+                let obb = PathBuf::from("media/0/Android/obb").join(pkg);
+                prune_replaced(upper, lower, &obb, None, &mut trash, &mut summary)?;
+                if let Some(game) = game_profile::by_package(pkg).filter(|g| !g.shared.is_empty()) {
+                    let root = game.external();
+                    prune_replaced(
+                        upper,
+                        lower,
+                        &root,
+                        Some((game, &root)),
+                        &mut trash,
+                        &mut summary,
+                    )?;
                 }
 
                 // 2. Caches are regenerated by Android and never hold sign-ins.
@@ -805,6 +888,9 @@ impl TemplateStore {
         let _templates = self.lock()?;
         self.recover_locked(name)?;
         let mut manifest = self.validated_layout(name)?;
+        if source == crate::PLAY_STORE || manifest.installer_sha256.is_some() {
+            bail!("Use Game library to update APKs without capturing play-store.");
+        }
         if manifest.source_instance != source || !manifest.sanitized_identity {
             bail!("Use the original standalone source of an identity-cleaned template.");
         }
@@ -853,20 +939,25 @@ impl TemplateStore {
         if !template_has_app(&manifest.data_base, package)? {
             bail!("Package `{package}` is missing from the original template.");
         }
-        let staging = self.stage_capture(&manifest)?;
+        let staging = self.stage_capture(&mut manifest)?;
         let staged = self.relocate(name, &manifest.data_base, staging.path())?;
         if !template_has_app(&staged, package)? {
             bail!("Package `{package}` is missing from `{source}`. Nothing was published.");
         }
-        if package == "com.stove.epic7.google" {
-            let assets = Path::new("media/0/Android/data/com.stove.epic7.google/files/gameres");
-            if !contained_meta(&staged, assets)?.is_some_and(|m| m.is_dir())
-                || fs::read_dir(staged.join(assets))?
-                    .next()
-                    .transpose()?
-                    .is_none()
-            {
-                bail!("Epic Seven resources are missing. Finish downloading in `{source}` first.");
+        if let Some(game) = game_profile::by_package(package) {
+            for required in &game.required_on_update {
+                let assets = game.external().join(required);
+                if !contained_meta(&staged, &assets)?.is_some_and(|m| m.is_dir())
+                    || fs::read_dir(staged.join(&assets))?
+                        .next()
+                        .transpose()?
+                        .is_none()
+                {
+                    bail!(
+                        "{} resources are missing. Finish downloading in `{source}` first.",
+                        game.name
+                    );
+                }
             }
         }
         // The copy can take minutes. Recheck before publication. The template lock also
@@ -1050,6 +1141,7 @@ fn prune_replaced(
     upper: &Path,
     lower: &Path,
     rel: &Path,
+    assets: Option<(&GameProfile, &Path)>,
     trash: &mut Trash,
     summary: &mut RebaseSummary,
 ) -> Result<()> {
@@ -1059,6 +1151,12 @@ fn prune_replaced(
     let Some(template) = contained_meta(lower, rel)? else {
         return Ok(());
     };
+    if let Some((game, root)) = assets
+        && rel != root
+        && !game.is_asset(rel.strip_prefix(root)?, guest.is_dir())
+    {
+        return Ok(());
+    }
     let path = upper.join(rel);
     if guest.is_file() {
         if template.is_file() && (template.len() > 0 || guest.len() == 0) {
@@ -1083,13 +1181,13 @@ fn prune_replaced(
     }
     names.sort();
     for name in names {
-        prune_replaced(upper, lower, &rel.join(name), trash, summary)?;
+        prune_replaced(upper, lower, &rel.join(name), assets, trash, summary)?;
     }
     let empty = fs::read_dir(&path)
         .with_context(|| format!("failed to read {}", path.display()))?
         .next()
         .is_none();
-    if empty {
+    if empty && !assets.is_some_and(|(_, root)| rel == root) {
         trash.discard(&path)?;
         summary.removed_paths.push(path);
     }
@@ -1386,6 +1484,17 @@ fn matching_app_dirs(app_dir: &Path, pkg: &str, descend: bool) -> Result<Vec<Pat
     Ok(out)
 }
 
+/// Used as a hint by the launcher and checked independently during capture.
+pub fn installed_games(data: &Path) -> Result<Vec<String>> {
+    let mut installed = Vec::new();
+    for game in game_profiles() {
+        if template_has_app(data, &game.package)? {
+            installed.push(game.package.clone());
+        }
+    }
+    Ok(installed)
+}
+
 /// Whether the template's `data-base` ships `pkg` with a real, non-empty `base.apk`. A
 /// directory that is merely named like the package does not count.
 fn template_has_app(lower: &Path, pkg: &str) -> Result<bool> {
@@ -1442,6 +1551,20 @@ mod tests {
     use ferrodroid_core::{DevicePreset, InstanceConfig};
     use std::collections::BTreeMap;
 
+    /// Paths relative to Android /data. Epic Seven's patched resources live in
+    /// media/0/Android/data/…/files/gameres, outside these private directories.
+    const EPIC7_PRIVATE: &[&str] = &[
+        "data/com.stove.epic7.google",
+        "user/0/com.stove.epic7.google",
+        "user_de/0/com.stove.epic7.google",
+        "media/0/Android/data/com.stove.epic7.google/files/config.db",
+        "media/0/Android/data/com.stove.epic7.google/files/config.db-journal",
+        "media/0/Android/data/com.stove.epic7.google/files/config.db-shm",
+        "media/0/Android/data/com.stove.epic7.google/files/config.db-wal",
+    ];
+
+    const RAID_PACKAGE: &str = "com.plarium.raidlegends";
+    const RAID_EXTERNAL: &str = "media/0/Android/data/com.plarium.raidlegends";
     const PKG: &str = "com.stove.epic7.google";
 
     /// Creates a standalone source instance with game assets and an identity file.
@@ -1500,6 +1623,8 @@ mod tests {
             source_instance: "master".into(),
             base_image: "lineage-20".into(),
             sanitized_identity: true,
+            installer_sha256: None,
+            game_packages: vec![],
             data_base: base.clone(),
         };
         fs::write(
@@ -1553,6 +1678,179 @@ mod tests {
                 .join("files/data.pack"),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn summoners_war_capture_is_conservative_and_detects_real_apks() {
+        let fx = Fixture::new("sw-clean");
+        let store = TemplateStore::new(fx.paths.clone());
+        let src = master(&fx, "setup", "v1");
+        let pkg = "com.com2us.smon.normal.freefull.google.kr.android.common";
+        put(&src, &format!("app/~~one/{pkg}.other-A/base.apk"), "other");
+        assert!(installed_games(&src).unwrap().is_empty());
+        let apk = format!("app/~~one/{pkg}-A/base.apk");
+        let split = format!("app/~~one/{pkg}-A/split_config.arm64_v8a.apk");
+        let obb = format!("media/0/Android/obb/{pkg}/main.obb");
+        for file in [&apk, &split, &obb] {
+            put(&src, file, "keep");
+        }
+        let private = [
+            format!("data/{pkg}/shared_prefs/player.xml"),
+            format!("user/0/{pkg}/files/login"),
+            format!("user_de/0/{pkg}/databases/save.db"),
+            format!("media/0/Android/data/{pkg}/files/unknown.db"),
+            format!("media/0/Android/media/{pkg}/unknown"),
+        ];
+        for file in &private {
+            put(&src, file, "private");
+        }
+        let clean = store
+            .capture_from_instance("my-custom-name", "setup", "lineage-20", "", true, false)
+            .unwrap();
+        assert_eq!(clean.single_game().unwrap().id, "summoners-war");
+        for file in [&apk, &split, &obb] {
+            assert!(clean.data_base.join(file).exists());
+        }
+        for file in &private {
+            assert!(src.join(file).exists());
+            assert!(!clean.data_base.join(file).exists());
+        }
+        let upper = guest(&fx, "player", &clean.name);
+        for file in &private {
+            put(&upper, file, "own");
+        }
+        store.rebase_instance("player", &[pkg.to_string()]).unwrap();
+        for file in &private {
+            assert!(upper.join(file).exists());
+        }
+    }
+
+    #[test]
+    fn legacy_manifest_resolves_installed_games_without_guessing_from_name() {
+        let fx = Fixture::new("legacy-games");
+        let store = TemplateStore::new(fx.paths.clone());
+        let base = fake_template(&fx, "custom", &["app"]);
+        let file = fx.paths.template_manifest_path("custom");
+        let raw = fs::read_to_string(&file)
+            .unwrap()
+            .replace("game_packages = []", "has_raid = true");
+        fs::write(&file, &raw).unwrap();
+        put(&base, &format!("app/{RAID_PACKAGE}-aa/base.apk"), "apk");
+        assert_eq!(store.list().unwrap()[0].single_game().unwrap().id, "raid");
+        put(&base, &format!("app/{PKG}-aa/base.apk"), "apk");
+        let games = store.list().unwrap();
+        assert_eq!(games[0].games().count(), 2);
+        assert!(games[0].single_game().is_none());
+        assert_eq!(fs::read_to_string(file).unwrap(), raw);
+    }
+
+    #[test]
+    fn raid_capture_shares_downloads_only_and_rebase_keeps_each_login() {
+        let fx = Fixture::new("raid-clean");
+        let store = TemplateStore::new(fx.paths.clone());
+        let src = master(&fx, "source", "original");
+        let apk = "app/~~h/com.plarium.raidlegends-A/base.apk";
+        let files = format!("{RAID_EXTERNAL}/files");
+        let bundle = format!("{files}/UnityCache/Shared/Hero/0000000000000000ecdb1c0000000000");
+        let assets = [
+            apk.to_owned(),
+            format!("{bundle}/__data"),
+            format!("{bundle}/__info"),
+            format!("{files}/UnityCache/Shared/__info"),
+            format!("{files}/12.00.0_1_Music.pck"),
+            format!("{files}/bundle_manifest.data"),
+            format!("{files}/bundle_manifest_hash.dat"),
+            format!("{files}/bundle_cdn.dat"),
+            format!("{files}/static-data/12.00.0/428ee16a35bd1d10a3929b287fa8d0fb"),
+            format!("media/0/Android/obb/{RAID_PACKAGE}/main.obb"),
+        ];
+        let private = [
+            format!("data/{RAID_PACKAGE}/shared_prefs/{RAID_PACKAGE}.v2.playerprefs.xml"),
+            format!("user/0/{RAID_PACKAGE}/app_webview/Default/Cookies"),
+            format!("user_de/0/{RAID_PACKAGE}/databases/login.db"),
+            format!("media/0/Android/media/{RAID_PACKAGE}/private"),
+            format!("{files}/dynamic-data/DeeplinkCache"),
+            format!("{files}/workers-serialization/serialization"),
+            format!("{files}/UnityCache/Temp/tmp"),
+            format!("{bundle}/credentials"),
+            format!("{files}/unknown.json"),
+            format!("{RAID_EXTERNAL}/session"),
+        ];
+        for rel in &private {
+            put(&src, rel, "login");
+        }
+        for rel in &assets {
+            put(&src, rel, "download");
+        }
+        put(&src, "data/com.plarium.raidlegends.test/save", "other");
+        let before = snapshot(&src);
+        let clean = store
+            .capture_from_instance("my-game", "source", "lineage-20", "", true, false)
+            .unwrap();
+        assert_eq!(clean.game_packages, [RAID_PACKAGE]);
+        assert_eq!(store.get("my-game").unwrap().game_packages, [RAID_PACKAGE]);
+        assert!(guest_private_paths(&clean.data_base).unwrap().is_empty());
+        assert_eq!(snapshot(&src), before);
+        assert!(
+            clean
+                .data_base
+                .join("data/com.plarium.raidlegends.test/save")
+                .exists()
+        );
+        let raw = store
+            .capture_from_instance("raw", "source", "lineage-20", "", false, false)
+            .unwrap();
+        let masks = guest_private_paths(&raw.data_base).unwrap();
+        for rel in &private {
+            assert!(!clean.data_base.join(rel).exists(), "{rel}");
+            assert!(raw.data_base.join(rel).exists());
+            assert!(masks.iter().any(|m| Path::new(rel).starts_with(m)));
+        }
+        for id in ["one", "two"] {
+            let upper = guest(&fx, id, "my-game");
+            for rel in &private {
+                put(&upper, rel, id);
+            }
+            for rel in &assets {
+                assert_eq!(
+                    fs::read_to_string(clean.data_base.join(rel)).unwrap(),
+                    "download"
+                );
+                put(&upper, rel, "old");
+            }
+            put(&upper, &format!("{files}/unique.pck"), "extra");
+            store.rebase_instance(id, &[RAID_PACKAGE.into()]).unwrap();
+            for rel in &assets {
+                assert!(!upper.join(rel).exists(), "{rel}");
+            }
+            for rel in &private {
+                assert_eq!(fs::read_to_string(upper.join(rel)).unwrap(), id);
+            }
+            assert!(upper.join(&files).join("unique.pck").exists());
+        }
+    }
+
+    #[test]
+    fn raid_capture_rejects_linked_asset_directories_before_publication() {
+        let fx = Fixture::new("raid-link");
+        let src = master(&fx, "source", "original");
+        let files = src.join(RAID_EXTERNAL).join("files");
+        fs::create_dir_all(&files).unwrap();
+        let victim = fx.paths.data_root.join("untouched");
+        fs::create_dir_all(&victim).unwrap();
+        put(&victim, "login", "original");
+        std::os::unix::fs::symlink(&victim, files.join("UnityCache")).unwrap();
+        let store = TemplateStore::new(fx.paths.clone());
+        assert!(
+            store
+                .capture_from_instance("raid", "source", "lineage-20", "", true, false)
+                .is_err()
+        );
+        assert!(!fx.paths.template_dir("raid").exists());
+        assert_eq!(
+            fs::read_to_string(victim.join("login")).unwrap(),
+            "original"
+        );
     }
 
     #[test]
@@ -2038,6 +2336,7 @@ mod tests {
     #[test]
     fn update_game_refreshes_all_profiles_and_preserves_private_data() {
         let fx = Fixture::new("tpl-update-game");
+        let _daemon = fx.idle_daemon();
         let store = TemplateStore::new(fx.paths.clone());
         let src = master(&fx, "master", "v1");
         let apk = "app/~~h/com.stove.epic7.google-A/base.apk";
@@ -2087,6 +2386,7 @@ mod tests {
     #[test]
     fn update_game_refuses_incomplete_sources_and_retries_interrupted_refresh() {
         let fx = Fixture::new("tpl-update-checks");
+        let _daemon = fx.idle_daemon();
         let store = TemplateStore::new(fx.paths.clone());
         let src = master(&fx, "master", "v1");
         let apk = "app/com.stove.epic7.google-A/base.apk";

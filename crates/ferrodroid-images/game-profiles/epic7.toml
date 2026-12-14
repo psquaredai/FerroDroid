@@ -1,0 +1,18 @@
+name = "Epic Seven"
+package = "com.stove.epic7.google"
+activity = "auto"
+status = "separate_ids"
+player_id = "Title screen"
+ram_mb = 4096
+cpu_percent = 250
+arm_bridge = "libhoudini.so"
+
+# Preserve other external files on capture. Refresh only gameres on update.
+private_external = [
+  "files/config.db",
+  "files/config.db-journal",
+  "files/config.db-shm",
+  "files/config.db-wal",
+]
+shared = ["files/gameres/**"]
+required_on_update = ["files/gameres"]

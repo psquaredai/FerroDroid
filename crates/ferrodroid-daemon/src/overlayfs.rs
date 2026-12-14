@@ -185,7 +185,7 @@ fn prepare_guest(base: &Path, upper: &Path) -> Result<()> {
 fn stage_private_layer(
     base: &Path,
     upper: &Path,
-    paths: &[&Path],
+    paths: &[PathBuf],
     whiteout: impl Fn(&Path) -> Result<()>,
 ) -> Result<()> {
     use std::os::unix::fs::fchown;
@@ -417,7 +417,7 @@ mod tests {
         let tmp = nix::unistd::mkdtemp(&std::env::temp_dir().join("fdrace-XXXXXX")).unwrap();
         let upper = tmp.join("data-upper");
         fs::create_dir(&upper).unwrap();
-        let result = stage_private_layer(&tmp, &upper, &[Path::new("mask")], |_| {
+        let result = stage_private_layer(&tmp, &upper, &[PathBuf::from("mask")], |_| {
             fs::write(upper.join("progress"), b"keep")?;
             Ok(())
         });

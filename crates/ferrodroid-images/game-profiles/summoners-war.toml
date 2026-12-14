@@ -1,0 +1,8 @@
+name = "Summoners War"
+package = "com.com2us.smon.normal.freefull.google.kr.android.common"
+activity = "auto"
+status = "experimental"
+ram_mb = 4096
+cpu_percent = 250
+arm_bridge = "libhoudini.so"
+shared = []
